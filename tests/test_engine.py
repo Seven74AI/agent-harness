@@ -15,6 +15,7 @@ class FakeGitHub:
         self.prs = {}         # n -> {"issue", "sha", "state", "merged", "checks", "comments"}
         self.comments = []
         self.merge_error = None
+        self.files = {}
 
     def add_issue(self, n, body="Do the thing.", labels=("ready-for-agent",)):
         self.issues[n] = {"number": n, "title": f"Issue {n}", "body": body,
@@ -23,6 +24,9 @@ class FakeGitHub:
     def open_pr(self, n, issue, sha="aaa1111", checks="passed"):
         self.prs[n] = {"issue": issue, "sha": sha, "state": "open", "merged": False,
                        "checks": checks, "comments": []}
+
+    def repo_file(self, path):
+        return self.files.get(path)
 
     def issues_with_label(self, label):
         return [{**i, "labels": [{"name": l} for l in i["labels"]]}
@@ -334,3 +338,30 @@ providers.claude = { routine_id = "trig_b" }
         path.write_text('state_dir = "/tmp/x"\n' + bad)
         with pytest.raises(ValueError):
             config.load(str(path))
+
+
+def test_repo_file_supplies_build_guidance_only(tmp_path):
+    h = Harness(tmp_path, build_instructions="- From the VPS config.")
+    h.gh.files[".agent-harness.toml"] = (
+        'base_branch = "develop"\ninstructions = "- Use Node from .nvmrc."\n'
+        'require_checks = false\nmax_review_rounds = 99\n')
+    h.gh.add_issue(1)
+    h.tick()
+    prompt = h.claude.launches[0][0]
+    assert "- From the VPS config." in prompt and "- Use Node from .nvmrc." in prompt
+    assert "against `develop`" in prompt
+    assert h.cfg.require_checks is True and h.cfg.max_review_rounds == 3   # policy untouched
+    events = [e["message"] for e in h.store.events(20)]
+    assert any("ignored settings" in m and "require_checks" in m for m in events)
+
+    h.gh.files.clear()                       # file removed: back to the VPS settings
+    h.gh.add_issue(2)
+    h.tick()
+    assert "against `main`" in h.claude.launches[1][0]
+
+
+def test_broken_repo_file_falls_back(h):
+    h.gh.files[".agent-harness.toml"] = "this is not toml ["
+    h.gh.add_issue(1)
+    h.tick()
+    assert h.state(1) == "building" and "against `main`" in h.claude.launches[0][0]

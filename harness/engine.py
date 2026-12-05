@@ -11,12 +11,16 @@ import random
 import re
 import secrets
 import time
+import tomllib
 import urllib.request
 from datetime import datetime, timezone
 
 from . import prompts
 from .github import GitHubError
 from .providers import LaunchError
+
+REPO_FILE = ".agent-harness.toml"
+MAX_INSTRUCTIONS = 4000
 
 BLOCKED_RE = re.compile(r"blocked\s+by", re.I)
 REF_RE = re.compile(r"(?:#|/issues/)(\d+)")
@@ -39,6 +43,8 @@ class Engine:
         self.cfg, self.store, self.gh, self.providers = cfg, store, gh, providers
         self.clock, self.rng = clock, rng
         self.notifier = notifier or self._post_notification
+        self._base = (cfg.base_branch, cfg.build_instructions)  # as set on this machine
+        self._repo_file_problem = ""
 
     # ---- reporting ---------------------------------------------------------
 
@@ -75,6 +81,35 @@ class Engine:
         self.store.set_meta("pause_reason", reason)
         self.log(None, f"launches paused for {self.cfg.pause_minutes} min: {reason}")
         self.notify(f"Launches paused for {self.cfg.pause_minutes} min: {reason}")
+
+    # ---- settings kept in the target repo ----------------------------------
+
+    def load_repo_settings(self):
+        """Apply `.agent-harness.toml` from the repo's default branch.
+
+        Only build guidance is read from it (`instructions`, `base_branch`). Merge,
+        review and routing rules stay in the dispatcher's own config, so a pull
+        request can never change the rules it is merged under.
+        """
+        branch, instructions = self._base
+        problem = ""
+        try:
+            text = self.gh.repo_file(REPO_FILE)
+            data = tomllib.loads(text) if text else {}
+            extra = data.get("instructions", "")
+            if not isinstance(extra, str) or not isinstance(data.get("base_branch", ""), str):
+                raise ValueError("`instructions` and `base_branch` must be strings")
+            branch = data.get("base_branch") or branch
+            instructions = "\n".join(p for p in (instructions.strip(), extra.strip()[:MAX_INSTRUCTIONS]) if p)
+            ignored = sorted(set(data) - {"instructions", "base_branch"})
+            if ignored:
+                problem = f"{REPO_FILE}: ignored settings {ignored} (not allowed in the repo file)"
+        except (ValueError, GitHubError) as e:
+            problem = f"{REPO_FILE} not applied: {e}"
+        self.cfg.base_branch, self.cfg.build_instructions = branch, instructions
+        if problem and problem != self._repo_file_problem:
+            self.log(None, problem)
+        self._repo_file_problem = problem
 
     # ---- routing -----------------------------------------------------------
 
@@ -137,7 +172,10 @@ class Engine:
         capacity = self.cfg.max_concurrent - len(self.store.active_runs())  # all repos
         if capacity <= 0:
             return
-        for issue in self.gh.issues_with_label(self.cfg.label_trigger):
+        issues = self.gh.issues_with_label(self.cfg.label_trigger)
+        if issues:
+            self.load_repo_settings()
+        for issue in issues:
             if capacity <= 0:
                 break
             n = issue["number"]

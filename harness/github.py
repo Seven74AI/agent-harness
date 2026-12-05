@@ -1,5 +1,6 @@
 """GitHub access through the `gh` CLI (REST only), using the host's gh login."""
 
+import base64
 import json
 import re
 import subprocess
@@ -42,6 +43,16 @@ class GitHub:
             if len(items) < 100:
                 return out
             page += 1
+
+    def repo_file(self, path):
+        """Text of a file on the default branch, or None if it does not exist."""
+        try:
+            data = self._api("GET", f"contents/{path}")
+        except GitHubError as e:
+            if "404" in str(e) or "Not Found" in str(e):
+                return None
+            raise
+        return base64.b64decode(data.get("content") or "").decode("utf-8", errors="replace")
 
     def issues_with_label(self, label):
         """Open issues carrying the label, oldest first."""

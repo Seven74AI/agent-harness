@@ -48,6 +48,42 @@ provider outage pauses launches for all of them.
 Adding a repo means: a table in the config, the labels and CI on the repo (step 1
 below), and access for each provider (steps 2 and 3).
 
+## Settings kept in the target repo
+
+Configuration is split in two, by who should be able to change it:
+
+| | Where | Changed by |
+|---|---|---|
+| Build environment: runtime version, install and test commands | files in the repo | agents, in the PR that needs the change |
+| Build guidance: instructions for the agent, base branch | `.agent-harness.toml` in the repo | agents or you, by PR |
+| Policy: merge rules, CI requirement, review, routing, tasks and tokens | `harness.toml` on the VPS | you only |
+
+`.agent-harness.toml` is optional and is read from the repo's default branch
+each time a build starts:
+
+```toml
+base_branch = "main"
+instructions = """
+- Use the bmad-build-auto skill to implement the issue.
+- Node version is pinned in .nvmrc.
+"""
+```
+
+Its instructions are added to those in `harness.toml`. Any other setting in
+the file is ignored and reported in the event log, so a pull request can never
+change the rules it is merged under.
+
+For the build environment, keep one setup script in the repo (for example
+`scripts/agent-setup.sh`) and have every environment call it:
+
+- **Claude**: the cloud environment's setup script only calls the repo's script,
+  e.g. `if [ -x repo/scripts/agent-setup.sh ]; then (cd repo && ./scripts/agent-setup.sh); fi`.
+- **Cursor**: `"install": "./scripts/agent-setup.sh"` in `.cursor/environment.json`.
+- **CI**: the workflow runs the same script.
+
+The build prompt tells agents to update these files when they change how the
+project is installed, built or tested.
+
 ## Routing
 
 | Label on the issue | Runs on |
