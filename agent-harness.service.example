@@ -1,0 +1,20 @@
+[Unit]
+Description=agent-harness dispatcher
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# A dedicated non-root user that is logged in to `gh` (and `claude`, for local runs).
+User=agent
+WorkingDirectory=/opt/agent-harness
+# CLAUDE_ROUTINE_TOKEN=..., CURSOR_API_KEY=...  (chmod 600)
+EnvironmentFile=/etc/agent-harness.env
+ExecStart=/usr/bin/python3 -m harness -c /etc/agent-harness.toml run
+Restart=always
+RestartSec=10
+# Local agents keep running across a dispatcher restart.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

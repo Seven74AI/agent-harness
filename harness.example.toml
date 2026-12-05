@@ -1,0 +1,54 @@
+# Copy to harness.toml (gitignored) and adjust. Secrets are read from environment
+# variables named below, never from this file.
+
+repo = "owner/repo"
+state_dir = "/var/lib/agent-harness"
+base_branch = "main"
+poll_seconds = 60
+max_concurrent = 2            # builds in flight at once (each uses subscription quota)
+max_attempts = 2              # builds that end without a PR before parking the issue
+build_timeout_minutes = 180   # launch -> PR opened
+pr_timeout_minutes = 720      # PR opened -> merged
+review_timeout_minutes = 60
+max_review_rounds = 3
+
+[labels]
+trigger = "ready-for-agent"
+building = "agent-building"
+needs_human = "needs-human"
+local = "runner:vps"          # put this on an issue to build it on this machine
+
+[routing]
+# Share of builds per cloud provider. Labels `agent:claude` / `agent:cursor` force one.
+weights = { claude = 100, cursor = 0 }
+fallback = false              # on a provider outage, try the other cloud provider
+
+[review]
+enabled = true
+provider = "other"            # "other" = a provider that did not build the PR, or a name
+
+[merge]
+method = "squash"
+require_checks = true         # never merge a PR that has no CI result
+
+[build]
+instructions = """
+- Use the bmad-build-auto skill to implement the issue.
+"""
+
+[providers.claude]
+routine_id = "trig_..."               # scheduled task with an API trigger (see README)
+token_env = "CLAUDE_ROUTINE_TOKEN"
+
+[providers.cursor]
+api_key_env = "CURSOR_API_KEY"
+# model = "..."                       # omit for the account default
+
+[providers.local]
+workdir = "/srv/agent-work"
+command = ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits",
+           "--output-format", "stream-json", "--verbose"]
+
+[notify]
+url = ""                              # e.g. https://ntfy.sh/<your-topic>; plain-text POST
+on_merge = true

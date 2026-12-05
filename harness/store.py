@@ -1,0 +1,93 @@
+"""SQLite state: one row per build attempt, plus an event log."""
+
+import sqlite3
+
+ACTIVE = ("building", "pr_open")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS runs (
+    id INTEGER PRIMARY KEY,
+    issue INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    provider TEXT NOT NULL,
+    state TEXT NOT NULL,            -- building | pr_open | merged | failed | needs_human
+    attempt INTEGER NOT NULL DEFAULT 1,
+    external_id TEXT NOT NULL DEFAULT '',
+    url TEXT NOT NULL DEFAULT '',
+    pr INTEGER,
+    note TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    launched_at REAL NOT NULL,
+    pr_opened_at REAL,
+    updated_at REAL NOT NULL,
+    review_sha TEXT NOT NULL DEFAULT '',
+    review_token TEXT NOT NULL DEFAULT '',
+    review_provider TEXT NOT NULL DEFAULT '',
+    review_url TEXT NOT NULL DEFAULT '',
+    review_at REAL,
+    review_rounds INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY,
+    ts REAL NOT NULL,
+    issue INTEGER,
+    message TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+
+    def create_run(self, now, **fields):
+        fields.update(launched_at=now, updated_at=now)
+        cols = ", ".join(fields)
+        marks = ", ".join("?" for _ in fields)
+        cur = self.db.execute(f"INSERT INTO runs ({cols}) VALUES ({marks})", list(fields.values()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def update_run(self, run_id, now, **fields):
+        fields["updated_at"] = now
+        sets = ", ".join(f"{k} = ?" for k in fields)
+        self.db.execute(f"UPDATE runs SET {sets} WHERE id = ?", [*fields.values(), run_id])
+        self.db.commit()
+
+    def run(self, run_id):
+        return self.db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+
+    def active_runs(self):
+        return self.db.execute(
+            "SELECT * FROM runs WHERE state IN (?, ?) ORDER BY id", ACTIVE).fetchall()
+
+    def last_run(self, issue):
+        return self.db.execute(
+            "SELECT * FROM runs WHERE issue = ? ORDER BY id DESC LIMIT 1", (issue,)).fetchone()
+
+    def recent_runs(self, limit):
+        return self.db.execute(
+            "SELECT * FROM runs WHERE state NOT IN (?, ?) ORDER BY updated_at DESC LIMIT ?",
+            (*ACTIVE, limit)).fetchall()
+
+    def event(self, now, issue, message):
+        self.db.execute("INSERT INTO events (ts, issue, message) VALUES (?, ?, ?)",
+                        (now, issue, message))
+        self.db.commit()
+
+    def events(self, limit):
+        rows = self.db.execute(
+            "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return rows[::-1]
+
+    def get_meta(self, key, default=""):
+        row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_meta(self, key, value):
+        self.db.execute("INSERT INTO meta (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
+        self.db.commit()

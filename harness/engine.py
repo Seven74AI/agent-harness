@@ -1,0 +1,291 @@
+"""The dispatcher: one `tick()` advances every run by at most one step.
+
+Run lifecycle:  building -> pr_open -> merged
+                    |           |
+                    v           v
+                 failed    needs_human
+`failed` re-arms the trigger label for another attempt; `needs_human` parks the issue.
+"""
+
+import random
+import re
+import secrets
+import time
+import urllib.request
+from datetime import datetime, timezone
+
+from . import prompts
+from .github import GitHubError
+from .providers import LaunchError
+
+BLOCKED_RE = re.compile(r"blocked\s+by", re.I)
+REF_RE = re.compile(r"(?:#|/issues/)(\d+)")
+
+
+def blockers(body):
+    nums = set()
+    for line in (body or "").splitlines():
+        if BLOCKED_RE.search(line):
+            nums.update(int(n) for n in REF_RE.findall(line))
+    return nums
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Engine:
+    def __init__(self, cfg, store, gh, providers, clock=time.time, rng=random, notifier=None):
+        self.cfg, self.store, self.gh, self.providers = cfg, store, gh, providers
+        self.clock, self.rng = clock, rng
+        self.notifier = notifier or self._post_notification
+
+    # ---- reporting ---------------------------------------------------------
+
+    def log(self, issue, message):
+        self.store.event(self.clock(), issue, message)
+        print(f"#{issue}: {message}" if issue else message, flush=True)
+
+    def notify(self, message):
+        try:
+            self.notifier(f"[{self.cfg.repo}] {message}")
+        except Exception as e:  # a broken notifier must never stop the dispatcher
+            print(f"notify failed: {e}", flush=True)
+
+    def _post_notification(self, message):
+        if self.cfg.notify_url:
+            req = urllib.request.Request(self.cfg.notify_url, data=message.encode(), method="POST")
+            urllib.request.urlopen(req, timeout=20).close()
+
+    def _safe(self, fn, *args):
+        """Best-effort GitHub side effect (labels, comments)."""
+        try:
+            fn(*args)
+        except GitHubError as e:
+            print(f"github: {e}", flush=True)
+
+    # ---- queue pause (provider outage) -------------------------------------
+
+    def paused(self):
+        return float(self.store.get_meta("paused_until", "0")) > self.clock()
+
+    def pause(self, reason):
+        until = self.clock() + self.cfg.pause_minutes * 60
+        self.store.set_meta("paused_until", until)
+        self.store.set_meta("pause_reason", reason)
+        self.log(None, f"launches paused for {self.cfg.pause_minutes} min: {reason}")
+        self.notify(f"Launches paused for {self.cfg.pause_minutes} min: {reason}")
+
+    # ---- routing -----------------------------------------------------------
+
+    def route(self, labels):
+        """Ordered provider names to try for a build."""
+        if self.cfg.label_local in labels:
+            return ["local"]
+        for name in self.providers:
+            if f"agent:{name}" in labels:
+                return [name]
+        weighted = {n: w for n, w in self.cfg.weights.items() if w > 0 and n in self.providers}
+        if not weighted:
+            return []
+        first = self.rng.choices(list(weighted), weights=list(weighted.values()))[0]
+        order = [first]
+        if self.cfg.fallback:
+            order += [n for n in self.providers if n != first and n != "local"]
+        return order
+
+    def reviewer_for(self, builder):
+        if self.cfg.review_provider != "other":
+            return self.cfg.review_provider
+        others = [n for n in self.providers if n not in (builder, "local")]
+        if others:
+            return others[0]
+        return builder if builder != "local" else next(iter(self.providers))
+
+    def _launch(self, names, prompt, pr=None):
+        errors = []
+        for name in names:
+            if name not in self.providers:
+                errors.append(f"{name}: not configured")
+                continue
+            try:
+                return name, self.providers[name].launch(prompt, pr=pr)
+            except LaunchError as e:
+                errors.append(f"{name}: {e}")
+        raise LaunchError("; ".join(errors) or "no provider available")
+
+    # ---- tick --------------------------------------------------------------
+
+    def tick(self):
+        self.store.set_meta("last_tick", self.clock())
+        for run in self.store.active_runs():
+            try:
+                if run["state"] == "building":
+                    self.advance_building(run)
+                else:
+                    self.advance_pr(run)
+            except Exception as e:  # one broken run must not block the others
+                print(f"#{run['issue']}: step failed, will retry: {e!r}", flush=True)
+        try:
+            self.intake()
+        except GitHubError as e:
+            print(f"intake: github error, will retry: {e}", flush=True)
+
+    def intake(self):
+        if self.paused():
+            return
+        capacity = self.cfg.max_concurrent - len(self.store.active_runs())
+        if capacity <= 0:
+            return
+        for issue in self.gh.issues_with_label(self.cfg.label_trigger):
+            if capacity <= 0:
+                break
+            n = issue["number"]
+            last = self.store.last_run(n)
+            if last and last["state"] in ("building", "pr_open"):
+                continue
+            if any(self.gh.issue_is_open(b) for b in blockers(issue.get("body")) if b != n):
+                continue
+            if not self.start(issue, last):
+                break  # provider outage: stop launching this tick
+            capacity -= 1
+
+    def start(self, issue, last):
+        n, title = issue["number"], issue.get("title") or ""
+        labels = [l["name"] for l in issue.get("labels", [])]
+        attempt = last["attempt"] + 1 if last and last["state"] == "failed" else 1
+        prompt = prompts.build(self.cfg, n, title, issue.get("body"))
+        try:
+            name, launch = self._launch(self.route(labels), prompt)
+        except LaunchError as e:
+            self.pause(f"could not start a build for #{n} ({e})")
+            return False
+        now = self.clock()
+        self.store.create_run(now, issue=n, title=title, provider=name, state="building",
+                              attempt=attempt, external_id=launch.external_id, url=launch.url)
+        self._safe(self.gh.add_label, n, self.cfg.label_building)
+        self._safe(self.gh.remove_label, n, self.cfg.label_trigger)
+        self._safe(self.gh.remove_label, n, self.cfg.label_needs_human)
+        where = f": {launch.url}" if launch.url.startswith("http") else ""
+        self._safe(self.gh.comment, n,
+                   f"🤖 Build started with `{name}` (attempt {attempt}/{self.cfg.max_attempts}){where}")
+        self.log(n, f"build started with {name} (attempt {attempt}) {launch.url}")
+        return True
+
+    # ---- building: waiting for the agent to open a PR ----------------------
+
+    def advance_building(self, run):
+        n, now = run["issue"], self.clock()
+        pr = self.gh.find_pr_for_issue(n, iso(run["launched_at"] - 60))
+        if pr:
+            self.store.update_run(run["id"], now, state="pr_open", pr=pr, pr_opened_at=now,
+                                  note="waiting for CI")
+            self.log(n, f"PR #{pr} opened")
+            return
+        if self.providers[run["provider"]].exited(run["external_id"]):
+            self.fail(run, "the agent exited without opening a pull request")
+        elif now - run["launched_at"] > self.cfg.build_timeout_minutes * 60:
+            self.fail(run, f"no pull request after {self.cfg.build_timeout_minutes} min")
+
+    def fail(self, run, reason):
+        """A build attempt produced no PR: retry, or park after max_attempts."""
+        n = run["issue"]
+        if run["attempt"] >= self.cfg.max_attempts:
+            self.park(run, f"{reason} (attempt {run['attempt']}/{self.cfg.max_attempts})")
+            return
+        self.store.update_run(run["id"], self.clock(), state="failed", error=reason)
+        self._safe(self.gh.remove_label, n, self.cfg.label_building)
+        self._safe(self.gh.add_label, n, self.cfg.label_trigger)
+        self._safe(self.gh.comment, n, f"❌ Build attempt {run['attempt']} failed: {reason}. Retrying.")
+        self.log(n, f"attempt {run['attempt']} failed: {reason}; retrying")
+
+    def park(self, run, reason):
+        """Stop working on the issue and hand it to a human."""
+        n = run["issue"]
+        self.store.update_run(run["id"], self.clock(), state="needs_human", error=reason)
+        self._safe(self.gh.remove_label, n, self.cfg.label_building)
+        self._safe(self.gh.add_label, n, self.cfg.label_needs_human)
+        self._safe(self.gh.comment, n,
+                   f"🛑 Stopped: {reason}. Needs a human. Re-add `{self.cfg.label_trigger}` to retry.")
+        self.log(n, f"needs human: {reason}")
+        self.notify(f"#{n} needs a human: {reason}")
+
+    # ---- pr_open: CI, review, merge ----------------------------------------
+
+    def note(self, run, text):
+        if run["note"] != text:
+            self.store.update_run(run["id"], self.clock(), note=text)
+            self.log(run["issue"], text)
+            return True
+        return False
+
+    def advance_pr(self, run):
+        n, pr_number, now = run["issue"], run["pr"], self.clock()
+        pr = self.gh.pr(pr_number)
+        if pr.get("merged"):
+            return self.finish(run)
+        if pr.get("state") != "open":
+            return self.park(run, f"PR #{pr_number} was closed without merging")
+        if now - run["pr_opened_at"] > self.cfg.pr_timeout_minutes * 60:
+            return self.park(run, f"PR #{pr_number} not merged after "
+                                  f"{self.cfg.pr_timeout_minutes} min ({run['note']})")
+        sha = pr["head"]["sha"]
+        checks = self.gh.checks(sha)
+        if checks == "none" and not self.cfg.require_checks:
+            checks = "passed"
+        if checks != "passed":
+            text = {"failed": "CI failed; waiting for the agent to fix it",
+                    "none": "waiting for CI (no checks reported yet)"}.get(checks, "waiting for CI")
+            return self.note(run, text)
+        if not self.cfg.review_enabled:
+            return self.merge(run, sha)
+        if run["review_sha"] != sha:
+            return self.request_review(run, sha)
+        verdict = self.gh.find_verdict(pr_number, run["review_token"])
+        if verdict == "approve":
+            return self.merge(run, sha)
+        if verdict == "request_changes":
+            return self.note(run, "changes requested; waiting for the agent to push fixes")
+        if now - run["review_at"] > self.cfg.review_timeout_minutes * 60:
+            self.log(n, "review timed out; requesting a new one")
+            self.request_review(run, sha)
+
+    def request_review(self, run, sha):
+        n = run["issue"]
+        if run["review_rounds"] >= self.cfg.max_review_rounds:
+            return self.park(run, f"PR #{run['pr']} still not approved after "
+                                  f"{run['review_rounds']} review rounds")
+        if self.paused():
+            return
+        token = secrets.token_hex(8)
+        prompt = prompts.review(self.cfg, n, run["pr"], sha, token)
+        try:
+            name, launch = self._launch([self.reviewer_for(run["provider"])], prompt, pr=run["pr"])
+        except LaunchError as e:
+            return self.pause(f"could not start a review for PR #{run['pr']} ({e})")
+        rounds = run["review_rounds"] + 1
+        self.store.update_run(run["id"], self.clock(), review_sha=sha, review_token=token,
+                              review_provider=name, review_url=launch.url,
+                              review_at=self.clock(), review_rounds=rounds,
+                              note=f"review {rounds} in progress ({name})")
+        self.log(n, f"review {rounds} of {sha[:7]} started with {name} {launch.url}")
+
+    def merge(self, run, sha):
+        try:
+            self.gh.merge(run["pr"], sha, self.cfg.merge_method)
+        except GitHubError as e:
+            if self.note(run, f"merge blocked: {str(e)[-200:]}"):
+                self._safe(self.gh.comment, run["pr"],
+                           f"⚠️ CI and review passed but the merge was refused. If `{self.cfg.base_branch}` "
+                           "has moved, please update this branch.")
+            return
+        self.finish(run)
+
+    def finish(self, run):
+        n = run["issue"]
+        self.store.update_run(run["id"], self.clock(), state="merged", note="")
+        self._safe(self.gh.remove_label, n, self.cfg.label_building)
+        self._safe(self.gh.close_issue, n)
+        self.log(n, f"PR #{run['pr']} merged")
+        if self.cfg.notify_on_merge:
+            self.notify(f"#{n} merged (PR #{run['pr']}, built by {run['provider']})")
