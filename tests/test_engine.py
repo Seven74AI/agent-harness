@@ -316,19 +316,21 @@ def test_config_applies_per_repo_overrides(tmp_path):
     path.write_text('''
 state_dir = "/tmp/x"
 [providers.claude]
-routine_id = "trig_default"
 token_env = "T"
 [review]
 enabled = false
 [repos."o/a"]
+providers.claude = { routine_id = "trig_a", token_env = "TA" }
 [repos."o/b"]
 base_branch = "develop"
 providers.claude = { routine_id = "trig_b" }
 ''')
     a, b = config.load(str(path))
-    assert (a.repo, a.base_branch, a.providers["claude"]["routine_id"]) == ("o/a", "main", "trig_default")
+    assert (a.repo, a.base_branch, a.providers["claude"]["routine_id"]) == ("o/a", "main", "trig_a")
     assert (b.repo, b.base_branch) == ("o/b", "develop")
     assert b.providers["claude"] == {"routine_id": "trig_b", "token_env": "T"}
-    path.write_text('state_dir = "/tmp/x"\n[repos."o/a"]\nbogus = 1\n')
-    with pytest.raises(ValueError):
-        config.load(str(path))
+    for bad in ('[repos."o/a"]\nbogus = 1\n',                       # unknown setting
+                '[providers.claude]\ntoken_env = "T"\n[repos."o/a"]\n'):  # no task for the repo
+        path.write_text('state_dir = "/tmp/x"\n' + bad)
+        with pytest.raises(ValueError):
+            config.load(str(path))

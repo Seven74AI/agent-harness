@@ -99,6 +99,9 @@ def _for_repo(path, base, name, overrides):
     for provider, weight in cfg.weights.items():
         if weight > 0 and provider not in cfg.providers:
             raise ValueError(f"{path}: {name}: weight for `{provider}` but no [providers.{provider}]")
+    if "claude" in cfg.providers and not cfg.providers["claude"].get("routine_id"):
+        raise ValueError(f"{path}: {name}: set providers.claude.routine_id in this repo's table "
+                         "(one scheduled task per repo)")
     if cfg.review_enabled and cfg.review_provider not in ("other", *cfg.providers):
         raise ValueError(f"{path}: {name}: review.provider `{cfg.review_provider}` is not configured")
     return cfg
