@@ -41,7 +41,7 @@ def _secret(settings, key):
     name = settings.get(key)
     value = os.environ.get(name or "")
     if not value:
-        raise LaunchError(f"environment variable {name!r} ({key}) is not set")
+        raise LaunchError(f"the environment variable named by `{key}` is not set")
     return value
 
 

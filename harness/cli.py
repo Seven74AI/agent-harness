@@ -52,6 +52,7 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("run", help="run the dispatcher loop")
     sub.add_parser("tick", help="run one dispatcher pass and exit")
+    sub.add_parser("resume", help="lift a launch pause now, after fixing its cause")
     st = sub.add_parser("status", help="show runs and recent events")
     st.add_argument("-e", "--events", type=int, default=15)
     args = parser.parse_args(argv)
@@ -67,6 +68,11 @@ def main(argv=None):
     def approver(c):
         a = c.approval
         return AppApprover(a["app_id"], a["installation_id"], a["key_path"]) if a else None
+
+    if args.command == "resume":
+        store.set_meta("paused_until", 0)
+        print("launch pause lifted")
+        return 0
 
     engines = [Engine(c, store, GitHub(c.repo), providers.build_all(c), approver=approver(c))
                for c in cfgs]

@@ -176,6 +176,7 @@ label, comment and merge on every target repo. No Python dependencies.
 python3 -m harness -c harness.toml status      # active runs, recent results, event log
 python3 -m harness -c harness.toml tick        # one pass, then exit (useful for a first test)
 python3 -m harness -c harness.toml run         # the dispatcher loop (what systemd runs)
+python3 -m harness -c harness.toml resume      # lift a launch pause after fixing its cause
 ```
 
 The config path can also come from the `HARNESS_CONFIG` environment variable.

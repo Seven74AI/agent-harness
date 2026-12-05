@@ -410,3 +410,13 @@ def test_failed_approval_blocks_the_merge(tmp_path):
     h.post_verdict(10)
     h.tick()
     assert not h.gh.prs[10]["merged"] and "approval failed" in h.last(1)["note"]
+
+
+def test_config_rejects_a_secret_pasted_as_variable_name(tmp_path):
+    from harness import config
+    path = tmp_path / "h.toml"
+    path.write_text('state_dir = "/tmp/x"\n[review]\nenabled = false\n[providers.claude]\n'
+                    'routine_id = "trig_1"\ntoken_env = "sk-ant-oat01-SECRETVALUE"\n[repos."o/a"]\n')
+    with pytest.raises(ValueError) as e:
+        config.load(str(path))
+    assert "SECRETVALUE" not in str(e.value) and "NAME of an environment variable" in str(e.value)

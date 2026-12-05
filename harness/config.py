@@ -2,6 +2,7 @@
 
 import copy
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field, fields
 
@@ -104,6 +105,14 @@ def _for_repo(path, base, name, overrides):
     if "claude" in cfg.providers and not cfg.providers["claude"].get("routine_id"):
         raise ValueError(f"{path}: {name}: no Claude scheduled task: set routine_id in "
                          "[providers.claude] or in this repo's table")
+    for provider, settings in cfg.providers.items():
+        for key in ("token_env", "api_key_env"):
+            # Never echo the value: a common mistake is to paste the secret itself here.
+            if key in settings and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(settings[key])):
+                raise ValueError(
+                    f"{path}: {name}: providers.{provider}.{key} must be the NAME of an "
+                    "environment variable (e.g. \"CLAUDE_ROUTINE_TOKEN\"), not the secret itself. "
+                    "Put the secret in the environment file.")
     if cfg.approval:
         missing = [k for k in ("app_id", "installation_id", "key_path") if not cfg.approval.get(k)]
         if missing:
