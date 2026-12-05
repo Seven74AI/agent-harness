@@ -36,8 +36,10 @@ instructions = """
 """
 
 [providers.claude]
-# One scheduled task per repo: each repo's table below sets its own routine_id and
-# token_env (see README). Nothing to set here.
+# The shared scheduled task (API trigger, see README), used by every repo that does
+# not set its own. Select all those repos in the task.
+routine_id = "trig_..."
+token_env = "CLAUDE_ROUTINE_TOKEN"
 
 [providers.cursor]
 api_key_env = "CURSOR_API_KEY"
@@ -53,14 +55,13 @@ url = ""                              # e.g. https://ntfy.sh/<your-topic>; plain
 on_merge = true
 
 # ---- Repositories -----------------------------------------------------------
-# One table per repo, each with its own Claude scheduled task. A repo can also override
+# One table per repo. An empty table uses every setting above. A repo can override
 # base_branch, instructions, weights, merge_method, require_checks, the timeouts,
 # and any provider setting.
 
-[repos."owner/first-repo"]
-providers.claude = { routine_id = "trig_...", token_env = "CLAUDE_TOKEN_FIRST_REPO" }
+[repos."owner/first-repo"]            # uses the shared task
 
-[repos."owner/second-repo"]
+[repos."owner/second-repo"]           # has its own task and settings
 providers.claude = { routine_id = "trig_...", token_env = "CLAUDE_TOKEN_SECOND_REPO" }
 base_branch = "develop"
 instructions = """

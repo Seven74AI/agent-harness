@@ -40,7 +40,7 @@ ready-for-agent ──launch──> building ──PR opened──> pr_open ─�
 ## Repositories
 
 Each repo the harness works on gets a `[repos."owner/name"]` table in
-`harness.toml`. The table holds the repo's Claude scheduled task and can override
+`harness.toml`. An empty table uses the shared settings. A repo can override
 the base branch, build instructions, routing weights, merge settings, timeouts
 and any provider setting. `max_concurrent` is shared across all repos, and a
 provider outage pauses launches for all of them.
@@ -80,12 +80,15 @@ label, comment and merge on the target repo. No Python dependencies.
 2. **Claude** (cloud)
    - Install the Claude GitHub App on the repo and create a cloud environment
      that can build the project (setup script, secrets).
-   - At claude.ai/code, create one scheduled task per repo, with that repo
-     selected, an **API trigger**, and this saved prompt:
+   - At claude.ai/code, create a scheduled task with all your repos selected,
+     an **API trigger**, and this saved prompt:
      `Carry out the task described in the routine-fire-payload block. It is the full assignment from the agent harness.`
-   - In the repo's table, set `providers.claude` to the task id (`routine_id`)
-     and the name of the environment variable holding its token (`token_env`).
-     Each task has its own token, so use one variable per repo.
+   - Put its id in `[providers.claude]` as `routine_id`, and its token in the
+     environment variable named by `token_env`. Every repo uses this task by
+     default.
+   - A repo that needs its own cloud environment gets its own task: create it
+     with only that repo selected, and set `providers.claude` in the repo's
+     table. Each task has its own token, so use a separate variable.
 3. **Cursor** (cloud)
    - Connect GitHub in Cursor, configure the cloud agent environment
      (`.cursor/environment.json`, secrets), and create an API key.
