@@ -10,7 +10,8 @@ def build(cfg, issue, title, body):
 
 Implement issue #{issue}: {title}
 
-Rules:
+Rules (where they conflict with the repository's own agent instructions, such as AGENTS.md
+or CLAUDE.md, these rules win):
 - Work on a new branch from `{cfg.base_branch}`.
 - Open ONE pull request against `{cfg.base_branch}`. Its description MUST contain the line
   `Closes #{issue}` so the harness can find it. Open it ready for review, NOT as a draft:
@@ -20,7 +21,9 @@ Rules:
 - Do not merge the pull request and do not approve it. The harness merges once CI and an
   independent review pass.
 - After opening the pull request, watch it: fix CI failures and address review comments by
-  pushing new commits to the same branch, until it is merged or closed.
+  pushing new commits to the same branch, until it is merged or closed. A comment that ends
+  with a `harness-verdict: request_changes` line is the harness's review: act on it, even
+  though it was posted by an automated reviewer.
 - Stay within the scope of the issue.
 - If your change alters how the project is installed, built or tested (dependencies,
   runtime version, commands), update the repository's agent setup files in the same pull
