@@ -269,6 +269,8 @@ class Engine:
         if now - run["pr_opened_at"] > self.cfg.pr_timeout_minutes * 60:
             return self.park(run, f"PR #{pr_number} not merged after "
                                   f"{self.cfg.pr_timeout_minutes} min ({run['note']})")
+        if pr.get("draft"):
+            return self.note(run, "pull request is a draft; waiting for the agent to mark it ready")
         sha = pr["head"]["sha"]
         checks = self.gh.checks(sha)
         if checks == "none" and not self.cfg.require_checks:

@@ -53,7 +53,8 @@ class FakeGitHub:
 
     def pr(self, n):
         p = self.prs[n]
-        return {"merged": p["merged"], "state": p["state"], "head": {"sha": p["sha"]}}
+        return {"merged": p["merged"], "state": p["state"], "head": {"sha": p["sha"]},
+                "draft": p.get("draft", False)}
 
     def checks(self, sha):
         return next(p["checks"] for p in self.prs.values() if p["sha"] == sha)
@@ -420,3 +421,15 @@ def test_config_rejects_a_secret_pasted_as_variable_name(tmp_path):
     with pytest.raises(ValueError) as e:
         config.load(str(path))
     assert "SECRETVALUE" not in str(e.value) and "NAME of an environment variable" in str(e.value)
+
+
+def test_draft_pr_is_not_reviewed_or_merged(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1)
+    h.gh.prs[10]["draft"] = True
+    h.tick(); h.tick()
+    assert h.cursor.launches == [] and "draft" in h.last(1)["note"]
+    h.gh.prs[10]["draft"] = False
+    h.tick()
+    assert len(h.cursor.launches) == 1

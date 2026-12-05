@@ -28,7 +28,7 @@ def stage(run):
         return "review", True
     if note.startswith("review"):
         return "review", False
-    return "ci", note.startswith("CI failed")
+    return "ci", note.startswith(("CI failed", "pull request is a draft"))
 
 
 def _run(row, now):

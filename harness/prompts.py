@@ -13,7 +13,10 @@ Implement issue #{issue}: {title}
 Rules:
 - Work on a new branch from `{cfg.base_branch}`.
 - Open ONE pull request against `{cfg.base_branch}`. Its description MUST contain the line
-  `Closes #{issue}` so the harness can find it.
+  `Closes #{issue}` so the harness can find it. Open it ready for review, NOT as a draft:
+  the harness ignores drafts.
+- Do not add review-request labels and do not ask anyone for a review: the harness
+  starts the review itself once CI passes.
 - Do not merge the pull request and do not approve it. The harness merges once CI and an
   independent review pass.
 - After opening the pull request, watch it: fix CI failures and address review comments by
