@@ -111,12 +111,18 @@ class GitHub:
             return "failed"
         return "pending" if "pending" in states else "passed"
 
-    def find_verdict(self, pr, token):
-        """First 'harness-verdict: <verdict> <token>' in PR comments or reviews, else None."""
-        bodies = [c.get("body") or "" for c in self._paged(f"issues/{pr}/comments")]
-        bodies += [r.get("body") or "" for r in self._paged(f"pulls/{pr}/reviews")]
-        for body in bodies:
-            for verdict, found in VERDICT_RE.findall(body):
+    def find_verdict(self, pr, token, authors=None):
+        """First 'harness-verdict: <verdict> <token>' in PR comments or reviews, else None.
+
+        With `authors`, only comments posted by one of those GitHub logins count.
+        """
+        allowed = {a.lower() for a in authors} if authors else None
+        posts = self._paged(f"issues/{pr}/comments") + self._paged(f"pulls/{pr}/reviews")
+        for post in posts:
+            login = ((post.get("user") or {}).get("login") or "").lower()
+            if allowed is not None and login not in allowed:
+                continue
+            for verdict, found in VERDICT_RE.findall(post.get("body") or ""):
                 if found.lower() == token:
                     return verdict.lower()
         return None

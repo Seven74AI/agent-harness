@@ -26,6 +26,12 @@ fallback = false              # on a provider outage, try the other cloud provid
 enabled = true
 provider = "other"            # "other" = a provider that did not build the PR, or a name
 
+# Per reviewing provider, the GitHub accounts whose verdict comment is accepted. The
+# verdict must carry the one-time token AND come from one of these accounts. A provider
+# not listed here is checked by token only (needed when it comments under your account).
+[review.verdict_authors]
+cursor = ["cursor[bot]"]
+
 [merge]
 method = "squash"
 require_checks = true         # never merge a PR that has no CI result

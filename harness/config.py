@@ -31,6 +31,7 @@ class Config:
 
     review_enabled: bool = True
     review_provider: str = "other"      # a provider name, or "other" (not the builder)
+    verdict_authors: dict = field(default_factory=dict)  # reviewer provider -> GitHub logins
 
     merge_method: str = "squash"
     require_checks: bool = True
@@ -69,6 +70,7 @@ def load(path):
     base.fallback = routing.get("fallback", base.fallback)
     base.review_enabled = review.get("enabled", base.review_enabled)
     base.review_provider = review.get("provider", base.review_provider)
+    base.verdict_authors = dict(review.get("verdict_authors", {}))
     base.merge_method = merge.get("method", base.merge_method)
     base.require_checks = merge.get("require_checks", base.require_checks)
     base.build_instructions = raw.get("build", {}).get("instructions", "")
@@ -113,6 +115,10 @@ def _for_repo(path, base, name, overrides):
                     f"{path}: {name}: providers.{provider}.{key} must be the NAME of an "
                     "environment variable (e.g. \"CLAUDE_ROUTINE_TOKEN\"), not the secret itself. "
                     "Put the secret in the environment file.")
+    for provider, logins in cfg.verdict_authors.items():
+        if not isinstance(logins, list) or not all(isinstance(x, str) and x for x in logins):
+            raise ValueError(f"{path}: {name}: review.verdict_authors.{provider} must be a "
+                             "list of GitHub logins")
     if cfg.approval:
         missing = [k for k in ("app_id", "installation_id", "key_path") if not cfg.approval.get(k)]
         if missing:

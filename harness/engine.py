@@ -283,7 +283,8 @@ class Engine:
             return self.merge(run, sha)
         if run["review_sha"] != sha:
             return self.request_review(run, sha)
-        verdict = self.gh.find_verdict(pr_number, run["review_token"])
+        verdict = self.gh.find_verdict(pr_number, run["review_token"],
+                                       self.cfg.verdict_authors.get(run["review_provider"]))
         if verdict == "approve":
             return self.merge(run, sha)
         if verdict == "request_changes":

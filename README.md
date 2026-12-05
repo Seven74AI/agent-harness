@@ -117,6 +117,13 @@ The token is random, generated per review, and tied to the reviewed commit, so
 a verdict cannot be forged by the build agent or reused after a new push. The
 dispatcher itself performs the merge, with the reviewed commit SHA.
 
+`[review.verdict_authors]` adds a second check: per reviewing provider, the
+GitHub accounts whose verdict is accepted (for Cursor, `cursor[bot]`). A
+comment with the right token from any other account is ignored. A provider
+that comments under your own account, as Claude does, cannot be told apart
+from the build agent this way, so leave it unlisted and it is checked by token
+only.
+
 ## Approval by a GitHub App
 
 GitHub does not let an account approve its own pull request, and cloud agents
