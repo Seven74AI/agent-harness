@@ -30,6 +30,14 @@ provider = "other"            # "other" = a provider that did not build the PR, 
 method = "squash"
 require_checks = true         # never merge a PR that has no CI result
 
+# Optional: a GitHub App that posts the approving review before the merge. Needed when
+# branch protection requires an approval. The App needs "Pull requests: write" and must
+# be installed on the repos. The key file must be readable only by the service user.
+# [approval]
+# app_id = "000000"
+# installation_id = "00000000"
+# key_path = "/etc/agent-harness/reviewer-app.pem"
+
 [build]
 instructions = """
 - Use the bmad-build-auto skill to implement the issue.

@@ -36,6 +36,7 @@ class Config:
 
     build_instructions: str = ""
     providers: dict = field(default_factory=dict)
+    approval: dict = field(default_factory=dict)   # GitHub App that approves before merge
     notify_url: str = ""
     notify_on_merge: bool = True
 
@@ -71,6 +72,7 @@ def load(path):
     base.require_checks = merge.get("require_checks", base.require_checks)
     base.build_instructions = raw.get("build", {}).get("instructions", "")
     base.providers = raw.get("providers", {})
+    base.approval = raw.get("approval", {})
     base.notify_url = notify.get("url", "")
     base.notify_on_merge = notify.get("on_merge", True)
     return [_for_repo(path, base, name, overrides) for name, overrides in repos.items()]
@@ -102,6 +104,13 @@ def _for_repo(path, base, name, overrides):
     if "claude" in cfg.providers and not cfg.providers["claude"].get("routine_id"):
         raise ValueError(f"{path}: {name}: no Claude scheduled task: set routine_id in "
                          "[providers.claude] or in this repo's table")
+    if cfg.approval:
+        missing = [k for k in ("app_id", "installation_id", "key_path") if not cfg.approval.get(k)]
+        if missing:
+            raise ValueError(f"{path}: {name}: [approval] is missing {missing}")
+        if not cfg.review_enabled:
+            raise ValueError(f"{path}: {name}: [approval] needs review enabled; without a "
+                             "review the App would approve unreviewed code")
     if cfg.review_enabled and cfg.review_provider not in ("other", *cfg.providers):
         raise ValueError(f"{path}: {name}: review.provider `{cfg.review_provider}` is not configured")
     return cfg

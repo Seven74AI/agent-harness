@@ -87,7 +87,7 @@ class FakeProvider:
 
 
 class Harness:
-    def __init__(self, tmp_path, repo="o/r", store=None, **overrides):
+    def __init__(self, tmp_path, repo="o/r", store=None, approving=False, **overrides):
         self.now = 1_000_000.0
         self.cfg = Config(repo=repo, state_dir=str(tmp_path), weights={"claude": 100, "cursor": 0},
                           **overrides)
@@ -96,8 +96,25 @@ class Harness:
         self.providers = {"claude": self.claude, "cursor": self.cursor, "local": self.local}
         self.store = store or Store(":memory:")
         self.notes = []
+        self.approvals = []
         self.engine = Engine(self.cfg, self.store, self.gh, self.providers, clock=lambda: self.now,
-                             rng=random.Random(1), notifier=self.notes.append)
+                             rng=random.Random(1), notifier=self.notes.append,
+                             approver=self if approving else None)
+
+    def approve(self, *args, **kwargs):
+        """As approver: (repo, pr, sha, body). As test helper: (pr, verdict='approve')."""
+        if len(args) + len(kwargs) >= 4:
+            return self.approve_as_app(*args, **kwargs)
+        return self.post_verdict(*args, **kwargs)
+
+    def approve_as_app(self, repo, pr, sha, body):
+        if self.approval_error:
+            raise GitHubError(self.approval_error)
+        self.approvals.append((repo, pr, sha))
+
+    approval_error = None
+
+
 
     def tick(self, minutes=0):
         self.now += minutes * 60
@@ -109,7 +126,7 @@ class Harness:
     def state(self, issue):
         return self.store.last_run("o/r", issue)["state"]
 
-    def approve(self, pr, verdict="approve"):
+    def post_verdict(self, pr, verdict="approve"):
         token = self.last(self.gh.prs[pr]["issue"])["review_token"]
         self.gh.prs[pr]["comments"].append(f"Looks fine.\nharness-verdict: {verdict} {token}")
 
@@ -365,3 +382,31 @@ def test_broken_repo_file_falls_back(h):
     h.gh.add_issue(1)
     h.tick()
     assert h.state(1) == "building" and "against `main`" in h.claude.launches[0][0]
+
+
+def test_app_approves_once_before_merging(tmp_path):
+    h = Harness(tmp_path, approving=True)
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1)
+    h.tick(); h.tick()
+    assert h.approvals == []                 # no approval before the reviewer's verdict
+    h.post_verdict(10)
+    h.gh.merge_error = "405 not mergeable"
+    h.tick(); h.tick()
+    assert h.approvals == [("o/r", 10, "aaa1111")]   # not repeated while the merge is refused
+    h.gh.merge_error = None
+    h.tick()
+    assert h.state(1) == "merged"
+
+
+def test_failed_approval_blocks_the_merge(tmp_path):
+    h = Harness(tmp_path, approving=True)
+    h.approval_error = "HTTP 401"
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1)
+    h.tick(); h.tick()
+    h.post_verdict(10)
+    h.tick()
+    assert not h.gh.prs[10]["merged"] and "approval failed" in h.last(1)["note"]

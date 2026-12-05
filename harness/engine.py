@@ -39,8 +39,10 @@ def iso(ts):
 
 
 class Engine:
-    def __init__(self, cfg, store, gh, providers, clock=time.time, rng=random, notifier=None):
+    def __init__(self, cfg, store, gh, providers, clock=time.time, rng=random, notifier=None,
+                 approver=None):
         self.cfg, self.store, self.gh, self.providers = cfg, store, gh, providers
+        self.approver = approver
         self.clock, self.rng = clock, rng
         self.notifier = notifier or self._post_notification
         self._base = (cfg.base_branch, cfg.build_instructions)  # as set on this machine
@@ -309,6 +311,15 @@ class Engine:
         self.log(n, f"review {rounds} of {sha[:7]} started with {name} {launch.url}")
 
     def merge(self, run, sha):
+        if self.approver and run["approved_sha"] != sha:
+            try:
+                self.approver.approve(
+                    self.cfg.repo, run["pr"], sha,
+                    f"Approved by the agent harness: CI passed and the independent review "
+                    f"({run['review_provider']}) approved commit {sha[:7]}.")
+            except GitHubError as e:
+                return self.note(run, f"approval failed: {str(e)[-200:]}")
+            self.store.update_run(run["id"], self.clock(), approved_sha=sha)
         try:
             self.gh.merge(run["pr"], sha, self.cfg.merge_method)
         except GitHubError as e:

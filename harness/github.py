@@ -4,6 +4,9 @@ import base64
 import json
 import re
 import subprocess
+import time
+import urllib.error
+import urllib.request
 
 VERDICT_RE = re.compile(r"harness-verdict:\s*(approve|request_changes)\s+([0-9a-f]{8,})", re.I)
 
@@ -120,3 +123,60 @@ class GitHub:
 
     def merge(self, pr, sha, method):
         self._api("PUT", f"pulls/{pr}/merge", {"sha": sha, "merge_method": method})
+
+
+def _b64url(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+class AppApprover:
+    """Posts approving reviews as a GitHub App, a distinct identity from the PR author.
+
+    Lets branch protection keep "require an approving review": only the dispatcher,
+    which holds the App key, can turn a reviewer verdict into an approval.
+    """
+
+    def __init__(self, app_id, installation_id, key_path):
+        self.app_id, self.installation_id, self.key_path = str(app_id), str(installation_id), key_path
+        self._token, self._expires = "", 0.0
+
+    def _jwt(self, now):
+        head = _b64url(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+        claims = _b64url(json.dumps(
+            {"iat": int(now) - 60, "exp": int(now) + 540, "iss": self.app_id}).encode())
+        signing_input = f"{head}.{claims}".encode()
+        try:
+            r = subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.key_path],
+                               input=signing_input, capture_output=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise GitHubError(f"cannot sign App token: {e}") from e
+        if r.returncode != 0:
+            raise GitHubError(f"cannot sign App token: {r.stderr.decode(errors='replace')[:200]}")
+        return f"{head}.{claims}.{_b64url(r.stdout)}"
+
+    def _request(self, path, bearer, payload=None):
+        req = urllib.request.Request(
+            f"https://api.github.com/{path}", method="POST",
+            data=json.dumps(payload).encode() if payload is not None else None,
+            headers={"Authorization": f"Bearer {bearer}", "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json", "User-Agent": "agent-harness"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.loads(resp.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            raise GitHubError(f"App {path}: HTTP {e.code}: "
+                              f"{e.read().decode(errors='replace')[:200]}") from e
+        except (urllib.error.URLError, TimeoutError, ValueError) as e:
+            raise GitHubError(f"App {path}: {e}") from e
+
+    def _installation_token(self):
+        now = time.time()
+        if now >= self._expires:
+            data = self._request(f"app/installations/{self.installation_id}/access_tokens",
+                                 self._jwt(now))
+            self._token, self._expires = data["token"], now + 45 * 60  # tokens last one hour
+        return self._token
+
+    def approve(self, repo, pr, sha, body):
+        self._request(f"repos/{repo}/pulls/{pr}/reviews", self._installation_token(),
+                      {"event": "APPROVE", "commit_id": sha, "body": body})

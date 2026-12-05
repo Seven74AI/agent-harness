@@ -117,6 +117,25 @@ The token is random, generated per review, and tied to the reviewed commit, so
 a verdict cannot be forged by the build agent or reused after a new push. The
 dispatcher itself performs the merge, with the reviewed commit SHA.
 
+## Approval by a GitHub App
+
+GitHub does not let an account approve its own pull request, and cloud agents
+usually push under your account. To keep "require an approving review" in
+branch protection, give the dispatcher a GitHub App to approve with:
+
+```toml
+[approval]
+app_id = "000000"
+installation_id = "00000000"
+key_path = "/etc/agent-harness/reviewer-app.pem"
+```
+
+When CI is green and the reviewer's verdict is `approve`, the dispatcher posts
+an approving review as the App on the reviewed commit, then merges. The App
+key stays on the VPS and no agent sees it, so a build agent cannot approve or
+merge its own work. The App needs the "Pull requests: write" permission, and
+`openssl` must be installed on the VPS.
+
 ## Setup
 
 Requirements: Python 3.11+, the `gh` CLI logged in as an account that can
@@ -127,8 +146,8 @@ label, comment and merge on every target repo. No Python dependencies.
      and `agent:claude` / `agent:cursor` if you want to force a provider on an issue.
    - Have CI (GitHub Actions) run your gates on pull requests: typecheck, lint,
      build, tests. With `require_checks = true` nothing merges without a CI result.
-   - If branch protection requires an approving review, the dispatcher's merge
-     will be refused. Protect the branch with required status checks instead.
+   - If branch protection requires an approving review, configure `[approval]`
+     (see below); otherwise the dispatcher's merge is refused.
 2. **Claude** (cloud)
    - Install the Claude GitHub App on each repo and create a cloud environment
      that can build the project (setup script, secrets).

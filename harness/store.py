@@ -26,7 +26,8 @@ CREATE TABLE IF NOT EXISTS runs (
     review_provider TEXT NOT NULL DEFAULT '',
     review_url TEXT NOT NULL DEFAULT '',
     review_at REAL,
-    review_rounds INTEGER NOT NULL DEFAULT 0
+    review_rounds INTEGER NOT NULL DEFAULT 0,
+    approved_sha TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,

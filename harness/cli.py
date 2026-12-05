@@ -7,7 +7,7 @@ import time
 
 from . import config, providers
 from .engine import Engine
-from .github import GitHub
+from .github import AppApprover, GitHub
 from .store import Store
 
 
@@ -64,7 +64,12 @@ def main(argv=None):
         status(cfgs, store, args.events)
         return 0
 
-    engines = [Engine(c, store, GitHub(c.repo), providers.build_all(c)) for c in cfgs]
+    def approver(c):
+        a = c.approval
+        return AppApprover(a["app_id"], a["installation_id"], a["key_path"]) if a else None
+
+    engines = [Engine(c, store, GitHub(c.repo), providers.build_all(c), approver=approver(c))
+               for c in cfgs]
 
     def tick_all():
         for engine in engines:
