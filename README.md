@@ -184,6 +184,35 @@ The config path can also come from the `HARNESS_CONFIG` environment variable.
 Notifications (issue parked, launches paused, PR merged) are sent as a
 plain-text POST to `[notify].url`, which works with ntfy.
 
+## Web dashboard
+
+`python3 -m harness -c harness.toml web` serves a read-only dashboard: dispatcher
+health, builds in flight with their stage (build, CI, review, merge) and links
+to the agent session and pull request, recent results, a per-provider
+comparison, and the event log. It refreshes every 10 seconds.
+
+It reads the dispatcher's database and nothing else: it cannot start, stop or
+change anything, and it holds no secrets. It listens on `127.0.0.1:8787` by
+default and refuses to listen on a public address unless
+`HARNESS_DASHBOARD_PASSWORD` is set.
+
+To publish it (for example on `build.example.com`):
+
+1. Install `agent-harness-web.service.example` as a systemd unit and start it.
+2. Put a reverse proxy in front, with TLS and a login. With Caddy:
+
+   ```
+   build.example.com {
+       basic_auth {
+           you <hash from `caddy hash-password`>
+       }
+       reverse_proxy 127.0.0.1:8787
+   }
+   ```
+
+The dashboard shows issue titles, session links and error messages, so keep
+it behind a login even though it is read-only.
+
 ## Limits to know
 
 - Claude's API trigger is a research preview, capped at 30 fires per hour per

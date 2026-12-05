@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Agent harness</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f6f6f6; --surface: #ffffff; --text: #191919; --muted: #666666;
+  --line: #e7e7e7; --line-strong: #c2c2c2; --track: #e7e7e7; --link: #1c5fb0;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+  --info: #257de0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #111111; --surface: #191919; --text: #efefef; --muted: #9c9c9c;
+    --line: #303030; --line-strong: #474747; --track: #303030; --link: #7db5f5;
+    --info: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1120px; margin: 0 auto; padding: 24px 20px 48px; }
+header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; margin-bottom: 20px; }
+h1 { font-size: 20px; margin: 0; font-weight: 650; }
+h2 { font-size: 13px; margin: 28px 0 10px; font-weight: 600; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .04em; }
+.muted { color: var(--muted); }
+.spacer { flex: 1; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.num { font-variant-numeric: tabular-nums; }
+
+.banner { display: none; gap: 10px; align-items: flex-start; padding: 12px 14px; margin-bottom: 16px;
+  background: var(--surface); border: 1px solid var(--line); border-left: 4px solid var(--warning);
+  border-radius: 8px; }
+.banner.show { display: flex; }
+.banner.critical { border-left-color: var(--critical); }
+
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
+.tile { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+.tile .label { color: var(--muted); font-size: 12px; }
+.tile .value { font-size: 28px; font-weight: 650; line-height: 1.2; margin-top: 4px;
+  display: flex; align-items: center; gap: 8px; }
+.tile .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+
+.status { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.dot { width: 18px; height: 18px; border-radius: 50%; display: inline-grid; place-items: center;
+  font-size: 11px; font-weight: 700; color: #fff; flex: none; }
+.dot.good { background: var(--good); } .dot.warning { background: var(--warning); color: #0b0b0b; }
+.dot.serious { background: var(--serious); color: #0b0b0b; } .dot.critical { background: var(--critical); }
+.dot.info { background: var(--info); } .dot.idle { background: var(--line-strong); color: var(--text); }
+
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px; margin-bottom: 10px; }
+.card.attention { border-left: 4px solid var(--warning); }
+.card .top { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; }
+.card .title { font-weight: 600; font-size: 15px; }
+.badge { border: 1px solid var(--line-strong); border-radius: 999px; padding: 1px 9px; font-size: 12px; }
+.steps { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; margin: 12px 0 8px; }
+.step { font-size: 12px; color: var(--muted); }
+.step .bar { height: 6px; background: var(--track); border-radius: 3px; margin-bottom: 5px; }
+.step.done .bar { background: var(--good); }
+.step.now .bar { background: var(--info); }
+.step.now.attention .bar { background: var(--warning); }
+.step.now { color: var(--text); font-weight: 600; }
+.links { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; }
+
+.panel { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow-x: auto; }
+table { width: 100%; min-width: 720px; border-collapse: collapse; }
+td.num { white-space: nowrap; }
+th, td { text-align: left; padding: 9px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-size: 12px; color: var(--muted); font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+td.right, th.right { text-align: right; }
+.empty { padding: 18px 16px; color: var(--muted); }
+.events { max-height: 380px; overflow-y: auto; }
+.events div { display: grid; grid-template-columns: 92px 1fr; gap: 10px; padding: 7px 14px;
+  border-bottom: 1px solid var(--line); }
+.events div:last-child { border-bottom: 0; }
+.clip { max-width: 420px; overflow-wrap: anywhere; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Agent harness</h1>
+    <span class="muted" id="repos"></span>
+    <span class="spacer"></span>
+    <span class="muted" id="fresh">Loading…</span>
+  </header>
+
+  <div class="banner" id="banner" role="status"><span id="banner-icon"></span><div id="banner-text"></div></div>
+
+  <section class="tiles" id="tiles" aria-label="Summary"></section>
+
+  <h2>Running now</h2>
+  <section id="active"></section>
+
+  <h2>Recent results</h2>
+  <section class="panel" id="recent"></section>
+
+  <h2>Providers, last 30 days</h2>
+  <section class="panel" id="providers"></section>
+
+  <h2>Event log</h2>
+  <section class="panel events" id="events"></section>
+</main>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") node.className = v; else node.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c === null || c === undefined || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+const link = (href, text) => href ? el("a", {href, target: "_blank", rel: "noopener noreferrer"}, text) : null;
+
+function ago(s) {
+  if (s === null || s === undefined) return "never";
+  if (s < 60) return s + "s";
+  if (s < 7200) return Math.floor(s / 60) + " min";
+  if (s < 172800) return Math.floor(s / 3600) + " h";
+  return Math.floor(s / 86400) + " d";
+}
+
+const STATUS = {
+  running:     ["good", "✓", "Running"],
+  paused:      ["warning", "!", "Paused"],
+  stale:       ["critical", "✕", "Not responding"],
+  merged:      ["good", "✓", "Merged"],
+  failed:      ["serious", "↻", "Retried"],
+  needs_human: ["critical", "!", "Needs you"],
+};
+function status(key, labelOverride) {
+  const [tone, icon, label] = STATUS[key] || ["idle", "•", key];
+  return el("span", {class: "status"}, el("span", {class: "dot " + tone, "aria-hidden": "true"}, icon),
+            labelOverride || label);
+}
+
+function tile(label, value, sub) {
+  return el("div", {class: "tile"}, el("div", {class: "label"}, label),
+            el("div", {class: "value num"}, value), el("div", {class: "sub"}, sub));
+}
+
+const STEPS = [["build", "Build"], ["ci", "CI"], ["review", "Review"], ["merge", "Merge"]];
+
+function activeCard(r) {
+  const at = STEPS.findIndex(s => s[0] === r.stage);
+  const steps = STEPS.map(([key, label], i) => el("div", {
+    class: "step" + (i < at ? " done" : i === at ? " now" + (r.attention ? " attention" : "") : ""),
+  }, el("div", {class: "bar"}), label + (i < at ? " ✓" : i === at ? " · in progress" : "")));
+  const what = r.state === "building"
+    ? "The agent is implementing the issue; no pull request yet."
+    : r.note || "Waiting.";
+  return el("article", {class: "card" + (r.attention ? " attention" : "")},
+    el("div", {class: "top"},
+      el("span", {class: "title"}, link(r.issue_url, `${r.repo}#${r.issue}`), " ", r.title),
+      el("span", {class: "spacer"}),
+      el("span", {class: "badge"}, "built by " + r.provider),
+      r.attempt > 1 && el("span", {class: "badge"}, "attempt " + r.attempt),
+      el("span", {class: "muted num"}, "started " + ago(r.age_s) + " ago")),
+    el("div", {class: "steps", role: "img",
+               "aria-label": `Stage: ${STEPS[at][1]}${r.attention ? ", needs attention" : ""}`}, steps),
+    el("div", {}, r.attention && status("paused", "Attention"), r.attention && " — ", what,
+       el("span", {class: "muted"}, ` (no change for ${ago(r.updated_s)})`)),
+    el("div", {class: "links", style: "margin-top:8px"},
+      link(r.session_url, "Agent session ↗"),
+      link(r.pr_url, `Pull request #${r.pr} ↗`),
+      link(r.review_url, `Review ${r.review_rounds} by ${r.review_provider} ↗`)));
+}
+
+function table(target, headers, rows, emptyText) {
+  if (!rows.length) return target.replaceChildren(el("div", {class: "empty"}, emptyText));
+  target.replaceChildren(el("table", {},
+    el("thead", {}, el("tr", {}, headers.map(([h, right]) => el("th", {class: right && "right"}, h)))),
+    el("tbody", {}, rows.map(cells => el("tr", {}, cells.map((c, i) =>
+      el("td", {class: (headers[i][1] ? "right num" : "") + (headers[i][2] ? " clip" : "")}, c)))))));
+}
+
+function render(d) {
+  $("repos").textContent = d.repos.join(" · ");
+  $("fresh").textContent = "Updated just now · refreshes every 10 s";
+
+  const banner = $("banner");
+  banner.className = "banner";
+  if (d.health === "paused") {
+    banner.className = "banner show";
+    $("banner-icon").replaceChildren(status("paused", " "));
+    $("banner-text").replaceChildren(el("strong", {}, `Launches are paused for ${ago(d.pause_left_s)} more. `),
+      d.pause_reason, el("div", {class: "muted"}, "Fix the cause, then run `harness resume` on the VPS."));
+  } else if (d.health === "stale") {
+    banner.className = "banner show critical";
+    $("banner-icon").replaceChildren(status("stale", " "));
+    $("banner-text").replaceChildren(el("strong", {}, "The dispatcher is not ticking. "),
+      d.tick_age_s === null ? "It has never run." : `Its last pass was ${ago(d.tick_age_s)} ago.`,
+      el("div", {class: "muted"}, "Check `systemctl status agent-harness` on the VPS."));
+  }
+
+  const attention = d.active.filter(r => r.attention).length;
+  $("tiles").replaceChildren(
+    tile("Dispatcher", status(d.health),
+         d.tick_age_s === null ? "never ticked" : `last pass ${ago(d.tick_age_s)} ago`),
+    tile("Builds in flight", `${d.active.length} / ${d.max_concurrent}`,
+         attention ? `${attention} need attention` : "none need attention"),
+    tile("Merged, last 7 days", d.week.merged, "pull requests merged by the harness"),
+    tile("Handed to you, last 7 days", d.week.needs_human, "issues parked as needs-human"));
+
+  $("active").replaceChildren(...(d.active.length ? d.active.map(activeCard)
+    : [el("div", {class: "panel empty"}, "Nothing is running. Label an issue ready-for-agent to start a build.")]));
+
+  table($("recent"), [["Issue"], ["Result"], ["Built by"], ["Took", true], ["When", true], ["Detail", false, true]],
+    d.recent.map(r => [
+      el("span", {}, link(r.issue_url, `${r.repo}#${r.issue}`), " ", r.title),
+      status(r.state), r.provider, ago(r.duration_s), ago(r.updated_s) + " ago",
+      el("span", {}, r.error, r.error && r.pr_url && " · ", link(r.pr_url, `PR #${r.pr} ↗`)),
+    ]), "No finished runs yet.");
+
+  table($("providers"),
+    [["Provider"], ["Routing weight", true], ["Builds", true], ["Merged", true], ["Needs you", true],
+     ["Retried", true], ["Average time to merge", true]],
+    d.providers.map(p => [p.provider, (d.weights[p.provider] ?? 0), p.builds, p.merged || 0,
+      p.needs_human || 0, p.failed || 0, p.avg_merge_s ? ago(p.avg_merge_s) : "–"]),
+    "No builds in the last 30 days.");
+
+  const events = $("events");
+  events.replaceChildren(...(d.events.length ? d.events.map(e => el("div", {},
+    el("span", {class: "muted num"}, ago(e.ago_s) + " ago"),
+    el("span", {}, e.issue ? el("strong", {}, `${e.repo}#${e.issue} `) : null, e.message)))
+    : [el("div", {class: "empty"}, "No events yet.")]));
+}
+
+let lastOk = 0;
+async function refresh() {
+  try {
+    const resp = await fetch("/api/state", {cache: "no-store"});
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    render(await resp.json());
+    lastOk = Date.now();
+  } catch (err) {
+    $("fresh").textContent = lastOk
+      ? `Dashboard lost contact ${ago(Math.round((Date.now() - lastOk) / 1000))} ago (${err.message})`
+      : `Cannot load data (${err.message})`;
+  }
+}
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>

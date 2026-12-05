@@ -53,6 +53,9 @@ def main(argv=None):
     sub.add_parser("run", help="run the dispatcher loop")
     sub.add_parser("tick", help="run one dispatcher pass and exit")
     sub.add_parser("resume", help="lift a launch pause now, after fixing its cause")
+    web = sub.add_parser("web", help="serve the read-only dashboard")
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8787)
     st = sub.add_parser("status", help="show runs and recent events")
     st.add_argument("-e", "--events", type=int, default=15)
     args = parser.parse_args(argv)
@@ -69,6 +72,10 @@ def main(argv=None):
         a = c.approval
         return AppApprover(a["app_id"], a["installation_id"], a["key_path"]) if a else None
 
+    if args.command == "web":
+        from . import web as dashboard
+        dashboard.serve(cfgs, args.host, args.port)
+        return 0
     if args.command == "resume":
         store.set_meta("paused_until", 0)
         print("launch pause lifted")

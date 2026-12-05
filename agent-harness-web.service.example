@@ -1,0 +1,15 @@
+[Unit]
+Description=agent-harness dashboard (read-only)
+After=network-online.target
+
+[Service]
+Type=simple
+User=agent
+WorkingDirectory=/opt/agent-harness
+# Listens on localhost only. Put a reverse proxy with TLS and a login in front of it.
+ExecStart=/usr/bin/python3 -m harness -c /etc/agent-harness.toml web --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
