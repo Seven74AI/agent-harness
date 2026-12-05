@@ -18,6 +18,10 @@ The dispatcher does only what the agents do not do themselves:
 Everything after launch is observed through GitHub (the PR, its checks, a
 verdict comment), so both providers are tracked the same way.
 
+**Status:** the dispatcher logic is covered by tests against fakes. It has not
+yet been run against the real GitHub, Claude and Cursor services; do a first
+`tick` on a throwaway issue before enabling the service.
+
 ## Run lifecycle
 
 ```
@@ -34,16 +38,27 @@ ready-for-agent ──launch──> building ──PR opened──> pr_open ─�
   Re-add `ready-for-agent` to start over.
 - A provider outage (auth, quota, HTTP error) does not count against the
   issue. Launches pause for `pause_minutes` and you are notified.
+- A review with no verdict after `review_timeout_minutes` is requested again,
+  and counts as a round.
 - An issue whose body has a `Blocked by #N` line is skipped while #N is open.
   It does not hold up the rest of the queue.
 
 ## Repositories
 
 Each repo the harness works on gets a `[repos."owner/name"]` table in
-`harness.toml`. An empty table uses the shared settings. A repo can override
-the base branch, build instructions, routing weights, merge settings, timeouts
-and any provider setting. `max_concurrent` is shared across all repos, and a
-provider outage pauses launches for all of them.
+`harness.toml`. An empty table uses the shared settings. A repo can override:
+
+| Key in the repo's table | Overrides |
+|---|---|
+| `base_branch`, `instructions` | branch PRs target, build instructions |
+| `weights`, `fallback` | routing |
+| `review_enabled`, `review_provider`, `max_review_rounds` | review |
+| `merge_method`, `require_checks` | merge |
+| `max_attempts`, `build_timeout_minutes`, `pr_timeout_minutes`, `review_timeout_minutes` | retries and timeouts |
+| `providers.<name>` | any provider setting, e.g. the repo's own Claude task |
+
+`max_concurrent` is shared across all repos, and a provider outage pauses
+launches for all of them. An unknown key stops the harness at startup.
 
 Adding a repo means: a table in the config, the labels and CI on the repo (step 1
 below), and access for each provider (steps 2 and 3).
@@ -77,7 +92,7 @@ For the build environment, keep one setup script in the repo (for example
 `scripts/agent-setup.sh`) and have every environment call it:
 
 - **Claude**: the cloud environment's setup script only calls the repo's script,
-  e.g. `if [ -x repo/scripts/agent-setup.sh ]; then (cd repo && ./scripts/agent-setup.sh); fi`.
+  e.g. `if [ -x <repo-name>/scripts/agent-setup.sh ]; then (cd <repo-name> && ./scripts/agent-setup.sh); fi`.
 - **Cursor**: `"install": "./scripts/agent-setup.sh"` in `.cursor/environment.json`.
 - **CI**: the workflow runs the same script.
 
@@ -105,16 +120,17 @@ dispatcher itself performs the merge, with the reviewed commit SHA.
 ## Setup
 
 Requirements: Python 3.11+, the `gh` CLI logged in as an account that can
-label, comment and merge on the target repo. No Python dependencies.
+label, comment and merge on every target repo. No Python dependencies.
 
 1. **Each target repo**
-   - Create the labels `ready-for-agent`, `agent-building`, `needs-human`, `runner:vps`.
+   - Create the labels `ready-for-agent`, `agent-building`, `needs-human`, `runner:vps`,
+     and `agent:claude` / `agent:cursor` if you want to force a provider on an issue.
    - Have CI (GitHub Actions) run your gates on pull requests: typecheck, lint,
      build, tests. With `require_checks = true` nothing merges without a CI result.
    - If branch protection requires an approving review, the dispatcher's merge
      will be refused. Protect the branch with required status checks instead.
 2. **Claude** (cloud)
-   - Install the Claude GitHub App on the repo and create a cloud environment
+   - Install the Claude GitHub App on each repo and create a cloud environment
      that can build the project (setup script, secrets).
    - At claude.ai/code, create a scheduled task with all your repos selected,
      an **API trigger**, and this saved prompt:
@@ -131,8 +147,9 @@ label, comment and merge on the target repo. No Python dependencies.
    - Put the key in the environment variable named by `api_key_env`.
 4. **Local runner** (optional): the `command` in `[providers.local]` runs in a
    fresh clone under `workdir`. The agent CLI must be logged in for the service user.
-5. Copy `harness.example.toml` to `harness.toml`, list your repos in it, then install the systemd unit
-   from `agent-harness.service.example`.
+5. Copy `harness.example.toml` to `harness.toml` and list your repos in it.
+6. Put the secrets in an environment file readable only by the service user,
+   then install the systemd unit from `agent-harness.service.example`.
 
 ## Commands
 
@@ -142,6 +159,8 @@ python3 -m harness -c harness.toml tick        # one pass, then exit (useful for
 python3 -m harness -c harness.toml run         # the dispatcher loop (what systemd runs)
 ```
 
+The config path can also come from the `HARNESS_CONFIG` environment variable.
+
 Notifications (issue parked, launches paused, PR merged) are sent as a
 plain-text POST to `[notify].url`, which works with ntfy.
 
@@ -150,6 +169,8 @@ plain-text POST to `[notify].url`, which works with ntfy.
 - Claude's API trigger is a research preview, capped at 30 fires per hour per
   task. Claude cloud sessions expose no status API, so a Claude run shows only
   its session link until its PR appears.
+- The Cursor integration targets the Cloud Agents API v1 (public beta). Cursor
+  was being renamed when this was written, so names in its dashboard may differ.
 - The dispatcher relies on the build agent to follow CI failures and review
   comments on its own PR. If it does not, the PR times out and is parked.
 - The local runner is not sandboxed by the harness. Run the service as a
