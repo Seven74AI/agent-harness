@@ -451,3 +451,16 @@ def test_verdict_must_come_from_an_allowed_author(tmp_path):
     h.gh.prs[10]["comments"].append(("Cursor[bot]", f"harness-verdict: approve {token}"))
     h.tick()
     assert h.gh.prs[10]["merged"]
+
+
+def test_cursor_payload_carries_model_and_params(monkeypatch):
+    from harness import providers
+    sent = {}
+    monkeypatch.setenv("CK", "k")
+    monkeypatch.setattr(providers, "_post_json",
+                        lambda url, headers, payload: sent.update(payload) or {"agent": {"id": "bc-1"}})
+    cfg = Config(repo="o/r", state_dir="/tmp/x")
+    providers.CursorCloud(cfg, {"api_key_env": "CK", "model": "m1",
+                                "model_params": {"effort": "medium"}}).launch("p", pr=3)
+    assert sent["model"] == {"id": "m1", "params": [{"id": "effort", "value": "medium"}]}
+    assert sent["repos"][0]["prUrl"].endswith("/pull/3") and sent["autoCreatePR"] is False

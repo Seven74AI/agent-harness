@@ -58,6 +58,8 @@ token_env = "CLAUDE_ROUTINE_TOKEN"
 [providers.cursor]
 api_key_env = "CURSOR_API_KEY"
 # model = "..."                       # omit for the account default
+# model_params = { }                  # per-model options such as reasoning effort; the
+#                                     # ids and values are listed by GET /v1/models
 
 [providers.local]
 workdir = "/srv/agent-work"

@@ -220,6 +220,17 @@ To publish it (for example on `build.example.com`):
 The dashboard shows issue titles, session links and error messages, so keep
 it behind a login even though it is read-only.
 
+## Model and effort
+
+The harness does not choose the model for cloud agents; each provider does:
+
+- **Claude**: the model and effort are set in the scheduled task (Edit, then the
+  model selector in the prompt box). Every build and review started through that
+  task uses them.
+- **Cursor**: `providers.cursor.model` and `model_params` in the config; without
+  them the account default is used.
+- **Local runner**: flags in `providers.local.command`, e.g. `"--effort", "medium"`.
+
 ## Limits to know
 
 - Claude's API trigger is a research preview, capped at 30 fires per hour per

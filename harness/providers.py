@@ -90,6 +90,9 @@ class CursorCloud:
         payload = {"prompt": {"text": prompt}, "repos": [repo], "autoCreatePR": pr is None}
         if self.settings.get("model"):
             payload["model"] = {"id": self.settings["model"]}
+            params = self.settings.get("model_params") or {}
+            if params:  # e.g. a reasoning-effort setting; ids come from GET /v1/models
+                payload["model"]["params"] = [{"id": k, "value": v} for k, v in params.items()]
         data = _post_json(
             self.settings.get("api_url", "https://api.cursor.com") + "/v1/agents",
             {"Authorization": f"Bearer {_secret(self.settings, 'api_key_env')}"}, payload)
