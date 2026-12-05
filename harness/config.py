@@ -1,14 +1,15 @@
 """Configuration: one TOML file, secrets from the environment."""
 
+import copy
 import os
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
 
 @dataclass
 class Config:
-    repo: str
     state_dir: str
+    repo: str = ""
     poll_seconds: int = 60
     max_concurrent: int = 2
     max_attempts: int = 2
@@ -44,6 +45,7 @@ class Config:
 
 
 def load(path):
+    """Return one Config per repository in the file's [repos] table."""
     with open(path, "rb") as f:
         raw = tomllib.load(f)
     labels = raw.get("labels", {})
@@ -52,26 +54,51 @@ def load(path):
     merge = raw.get("merge", {})
     notify = raw.get("notify", {})
     top = {k: v for k, v in raw.items() if not isinstance(v, dict)}
-    for required in ("repo", "state_dir"):
-        if not top.get(required):
-            raise ValueError(f"{path}: `{required}` is required")
-    cfg = Config(**top)
+    if not top.get("state_dir"):
+        raise ValueError(f"{path}: `state_dir` is required")
+    repos = raw.get("repos") or {}
+    if not repos:
+        raise ValueError(f"{path}: add at least one [repos.\"owner/name\"] table")
+    base = Config(**top)
     for key in ("trigger", "building", "needs_human", "local"):
         if key in labels:
-            setattr(cfg, f"label_{key}", labels[key])
-    cfg.weights = dict(routing.get("weights", cfg.weights))
-    cfg.fallback = routing.get("fallback", cfg.fallback)
-    cfg.review_enabled = review.get("enabled", cfg.review_enabled)
-    cfg.review_provider = review.get("provider", cfg.review_provider)
-    cfg.merge_method = merge.get("method", cfg.merge_method)
-    cfg.require_checks = merge.get("require_checks", cfg.require_checks)
-    cfg.build_instructions = raw.get("build", {}).get("instructions", "")
-    cfg.providers = raw.get("providers", {})
-    cfg.notify_url = notify.get("url", "")
-    cfg.notify_on_merge = notify.get("on_merge", True)
-    for name, weight in cfg.weights.items():
-        if weight > 0 and name not in cfg.providers:
-            raise ValueError(f"{path}: routing weight for `{name}` but no [providers.{name}]")
+            setattr(base, f"label_{key}", labels[key])
+    base.weights = dict(routing.get("weights", base.weights))
+    base.fallback = routing.get("fallback", base.fallback)
+    base.review_enabled = review.get("enabled", base.review_enabled)
+    base.review_provider = review.get("provider", base.review_provider)
+    base.merge_method = merge.get("method", base.merge_method)
+    base.require_checks = merge.get("require_checks", base.require_checks)
+    base.build_instructions = raw.get("build", {}).get("instructions", "")
+    base.providers = raw.get("providers", {})
+    base.notify_url = notify.get("url", "")
+    base.notify_on_merge = notify.get("on_merge", True)
+    return [_for_repo(path, base, name, overrides) for name, overrides in repos.items()]
+
+
+PER_REPO = {f.name for f in fields(Config)} - {"repo", "state_dir", "providers", "poll_seconds",
+                                               "max_concurrent", "pause_minutes"}
+
+
+def _for_repo(path, base, name, overrides):
+    """The shared settings with one repo's overrides applied."""
+    if name.count("/") != 1:
+        raise ValueError(f"{path}: repo `{name}` must be written owner/name")
+    cfg = copy.deepcopy(base)
+    cfg.repo = name
+    for key, value in overrides.items():
+        if key == "providers":
+            for provider, settings in value.items():
+                cfg.providers[provider] = {**cfg.providers.get(provider, {}), **settings}
+        elif key == "instructions":
+            cfg.build_instructions = value
+        elif key in PER_REPO:
+            setattr(cfg, key, value)
+        else:
+            raise ValueError(f"{path}: unknown setting `{key}` for repo `{name}`")
+    for provider, weight in cfg.weights.items():
+        if weight > 0 and provider not in cfg.providers:
+            raise ValueError(f"{path}: {name}: weight for `{provider}` but no [providers.{provider}]")
     if cfg.review_enabled and cfg.review_provider not in ("other", *cfg.providers):
-        raise ValueError(f"{path}: review.provider `{cfg.review_provider}` has no [providers] entry")
+        raise ValueError(f"{path}: {name}: review.provider `{cfg.review_provider}` is not configured")
     return cfg

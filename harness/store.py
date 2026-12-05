@@ -7,6 +7,7 @@ ACTIVE = ("building", "pr_open")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY,
+    repo TEXT NOT NULL,
     issue INTEGER NOT NULL,
     title TEXT NOT NULL DEFAULT '',
     provider TEXT NOT NULL,
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
     ts REAL NOT NULL,
+    repo TEXT NOT NULL DEFAULT '',
     issue INTEGER,
     message TEXT NOT NULL
 );
@@ -60,22 +62,25 @@ class Store:
     def run(self, run_id):
         return self.db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
 
-    def active_runs(self):
+    def active_runs(self, repo=None):
+        """Runs in flight, for one repo or (repo=None) across all of them."""
         return self.db.execute(
-            "SELECT * FROM runs WHERE state IN (?, ?) ORDER BY id", ACTIVE).fetchall()
+            "SELECT * FROM runs WHERE state IN (?, ?) AND (? IS NULL OR repo = ?) ORDER BY id",
+            (*ACTIVE, repo, repo)).fetchall()
 
-    def last_run(self, issue):
+    def last_run(self, repo, issue):
         return self.db.execute(
-            "SELECT * FROM runs WHERE issue = ? ORDER BY id DESC LIMIT 1", (issue,)).fetchone()
+            "SELECT * FROM runs WHERE repo = ? AND issue = ? ORDER BY id DESC LIMIT 1",
+            (repo, issue)).fetchone()
 
     def recent_runs(self, limit):
         return self.db.execute(
             "SELECT * FROM runs WHERE state NOT IN (?, ?) ORDER BY updated_at DESC LIMIT ?",
             (*ACTIVE, limit)).fetchall()
 
-    def event(self, now, issue, message):
-        self.db.execute("INSERT INTO events (ts, issue, message) VALUES (?, ?, ?)",
-                        (now, issue, message))
+    def event(self, now, repo, issue, message):
+        self.db.execute("INSERT INTO events (ts, repo, issue, message) VALUES (?, ?, ?, ?)",
+                        (now, repo, issue, message))
         self.db.commit()
 
     def events(self, limit):

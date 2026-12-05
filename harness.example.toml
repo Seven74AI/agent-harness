@@ -1,11 +1,10 @@
 # Copy to harness.toml (gitignored) and adjust. Secrets are read from environment
 # variables named below, never from this file.
 
-repo = "owner/repo"
 state_dir = "/var/lib/agent-harness"
-base_branch = "main"
+base_branch = "main"             # default; can be overridden per repo
 poll_seconds = 60
-max_concurrent = 2            # builds in flight at once (each uses subscription quota)
+max_concurrent = 2            # builds in flight at once, across all repos
 max_attempts = 2              # builds that end without a PR before parking the issue
 build_timeout_minutes = 180   # launch -> PR opened
 pr_timeout_minutes = 720      # PR opened -> merged
@@ -37,7 +36,9 @@ instructions = """
 """
 
 [providers.claude]
-routine_id = "trig_..."               # scheduled task with an API trigger (see README)
+# Default scheduled task (API trigger, see README). A task only works on the repos
+# selected in it, so either select all your repos there or override per repo below.
+routine_id = "trig_..."
 token_env = "CLAUDE_ROUTINE_TOKEN"
 
 [providers.cursor]
@@ -52,3 +53,17 @@ command = ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits",
 [notify]
 url = ""                              # e.g. https://ntfy.sh/<your-topic>; plain-text POST
 on_merge = true
+
+# ---- Repositories -----------------------------------------------------------
+# One table per repo. An empty table uses every setting above. A repo can override
+# base_branch, instructions, weights, merge_method, require_checks, the timeouts,
+# and any provider setting.
+
+[repos."owner/first-repo"]
+
+[repos."owner/second-repo"]
+base_branch = "develop"
+instructions = """
+- Run `make check` before opening the pull request.
+"""
+providers.claude = { routine_id = "trig_...", token_env = "CLAUDE_ROUTINE_TOKEN_SECOND" }

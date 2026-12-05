@@ -43,8 +43,8 @@ class Engine:
     # ---- reporting ---------------------------------------------------------
 
     def log(self, issue, message):
-        self.store.event(self.clock(), issue, message)
-        print(f"#{issue}: {message}" if issue else message, flush=True)
+        self.store.event(self.clock(), self.cfg.repo, issue, message)
+        print(f"{self.cfg.repo}#{issue}: {message}" if issue else message, flush=True)
 
     def notify(self, message):
         try:
@@ -118,7 +118,7 @@ class Engine:
 
     def tick(self):
         self.store.set_meta("last_tick", self.clock())
-        for run in self.store.active_runs():
+        for run in self.store.active_runs(self.cfg.repo):
             try:
                 if run["state"] == "building":
                     self.advance_building(run)
@@ -134,14 +134,14 @@ class Engine:
     def intake(self):
         if self.paused():
             return
-        capacity = self.cfg.max_concurrent - len(self.store.active_runs())
+        capacity = self.cfg.max_concurrent - len(self.store.active_runs())  # all repos
         if capacity <= 0:
             return
         for issue in self.gh.issues_with_label(self.cfg.label_trigger):
             if capacity <= 0:
                 break
             n = issue["number"]
-            last = self.store.last_run(n)
+            last = self.store.last_run(self.cfg.repo, n)
             if last and last["state"] in ("building", "pr_open"):
                 continue
             if any(self.gh.issue_is_open(b) for b in blockers(issue.get("body")) if b != n):
@@ -161,7 +161,7 @@ class Engine:
             self.pause(f"could not start a build for #{n} ({e})")
             return False
         now = self.clock()
-        self.store.create_run(now, issue=n, title=title, provider=name, state="building",
+        self.store.create_run(now, repo=self.cfg.repo, issue=n, title=title, provider=name, state="building",
                               attempt=attempt, external_id=launch.external_id, url=launch.url)
         self._safe(self.gh.add_label, n, self.cfg.label_building)
         self._safe(self.gh.remove_label, n, self.cfg.label_trigger)

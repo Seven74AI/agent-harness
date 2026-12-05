@@ -7,7 +7,7 @@ one place.
 
 The dispatcher does only what the agents do not do themselves:
 
-1. **Watch** the repo for open issues labelled `ready-for-agent`.
+1. **Watch** each configured repo for open issues labelled `ready-for-agent`.
 2. **Route** each issue to a provider (weighted random, or forced by label).
 3. **Launch** an agent with the issue text. The agent implements it and opens a PR.
 4. **Gate** the PR: wait for CI to pass, then launch an independent review by
@@ -37,6 +37,17 @@ ready-for-agent ──launch──> building ──PR opened──> pr_open ─�
 - An issue whose body has a `Blocked by #N` line is skipped while #N is open.
   It does not hold up the rest of the queue.
 
+## Repositories
+
+Each repo the harness works on gets a `[repos."owner/name"]` table in
+`harness.toml`. An empty table uses the shared settings. A repo can override
+the base branch, build instructions, routing weights, merge settings, timeouts
+and any provider setting. `max_concurrent` is shared across all repos, and a
+provider outage pauses launches for all of them.
+
+Adding a repo means: a table in the config, the labels and CI on the repo (step 1
+below), and access for each provider (steps 2 and 3).
+
 ## Routing
 
 | Label on the issue | Runs on |
@@ -60,7 +71,7 @@ dispatcher itself performs the merge, with the reviewed commit SHA.
 Requirements: Python 3.11+, the `gh` CLI logged in as an account that can
 label, comment and merge on the target repo. No Python dependencies.
 
-1. **Target repo**
+1. **Each target repo**
    - Create the labels `ready-for-agent`, `agent-building`, `needs-human`, `runner:vps`.
    - Have CI (GitHub Actions) run your gates on pull requests: typecheck, lint,
      build, tests. With `require_checks = true` nothing merges without a CI result.
@@ -74,13 +85,17 @@ label, comment and merge on the target repo. No Python dependencies.
      `Carry out the task described in the routine-fire-payload block. It is the full assignment from the agent harness.`
    - Put its id in `providers.claude.routine_id` and its token in the
      environment variable named by `token_env`.
+   - A task only works on the repositories selected in it. Either select all
+     your repos in one task, or create one task per repo and set
+     `providers.claude` in that repo's table. One task per repo is the safer
+     choice when the repos need different cloud environments.
 3. **Cursor** (cloud)
    - Connect GitHub in Cursor, configure the cloud agent environment
      (`.cursor/environment.json`, secrets), and create an API key.
    - Put the key in the environment variable named by `api_key_env`.
 4. **Local runner** (optional): the `command` in `[providers.local]` runs in a
    fresh clone under `workdir`. The agent CLI must be logged in for the service user.
-5. Copy `harness.example.toml` to `harness.toml`, then install the systemd unit
+5. Copy `harness.example.toml` to `harness.toml`, list your repos in it, then install the systemd unit
    from `agent-harness.service.example`.
 
 ## Commands

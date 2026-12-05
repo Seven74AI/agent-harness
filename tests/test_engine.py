@@ -83,14 +83,14 @@ class FakeProvider:
 
 
 class Harness:
-    def __init__(self, tmp_path, **overrides):
+    def __init__(self, tmp_path, repo="o/r", store=None, **overrides):
         self.now = 1_000_000.0
-        self.cfg = Config(repo="o/r", state_dir=str(tmp_path), weights={"claude": 100, "cursor": 0},
+        self.cfg = Config(repo=repo, state_dir=str(tmp_path), weights={"claude": 100, "cursor": 0},
                           **overrides)
         self.gh = FakeGitHub()
         self.claude, self.cursor, self.local = (FakeProvider(n) for n in ("claude", "cursor", "local"))
         self.providers = {"claude": self.claude, "cursor": self.cursor, "local": self.local}
-        self.store = Store(":memory:")
+        self.store = store or Store(":memory:")
         self.notes = []
         self.engine = Engine(self.cfg, self.store, self.gh, self.providers, clock=lambda: self.now,
                              rng=random.Random(1), notifier=self.notes.append)
@@ -99,11 +99,14 @@ class Harness:
         self.now += minutes * 60
         self.engine.tick()
 
+    def last(self, issue):
+        return self.store.last_run("o/r", issue)
+
     def state(self, issue):
-        return self.store.last_run(issue)["state"]
+        return self.store.last_run("o/r", issue)["state"]
 
     def approve(self, pr, verdict="approve"):
-        token = self.store.last_run(self.gh.prs[pr]["issue"])["review_token"]
+        token = self.last(self.gh.prs[pr]["issue"])["review_token"]
         self.gh.prs[pr]["comments"].append(f"Looks fine.\nharness-verdict: {verdict} {token}")
 
 
@@ -153,7 +156,7 @@ def test_blocked_issue_does_not_block_the_queue(h):
     h.gh.add_issue(2, labels=())            # open, not ready
     h.gh.add_issue(3)
     h.tick()
-    assert h.store.last_run(1) is None
+    assert h.last(1) is None
     assert h.state(3) == "building"
 
 
@@ -161,7 +164,7 @@ def test_concurrency_cap(h):
     for n in (1, 2, 3):
         h.gh.add_issue(n)
     h.tick()
-    assert len(h.claude.launches) == 2 and h.store.last_run(3) is None
+    assert len(h.claude.launches) == 2 and h.last(3) is None
 
 
 def test_provider_outage_pauses_without_consuming_attempts(h):
@@ -169,15 +172,15 @@ def test_provider_outage_pauses_without_consuming_attempts(h):
     h.gh.add_issue(2)
     h.claude.error = "HTTP 401: token expired"
     h.tick()
-    assert h.store.last_run(1) is None and h.store.last_run(2) is None
+    assert h.last(1) is None and h.last(2) is None
     assert h.gh.issues[1]["labels"] == {"ready-for-agent"}
     assert len(h.notes) == 1 and "paused" in h.notes[0]
 
     h.claude.error = None
     h.tick(minutes=5)
-    assert h.store.last_run(1) is None      # still paused
+    assert h.last(1) is None      # still paused
     h.tick(minutes=11)
-    assert h.store.last_run(1)["attempt"] == 1
+    assert h.last(1)["attempt"] == 1
 
 
 def test_fallback_uses_the_other_provider(tmp_path):
@@ -185,14 +188,14 @@ def test_fallback_uses_the_other_provider(tmp_path):
     h.gh.add_issue(1)
     h.claude.error = "HTTP 503"
     h.tick()
-    assert h.store.last_run(1)["provider"] == "cursor"
+    assert h.last(1)["provider"] == "cursor"
 
 
 def test_build_timeout_retries_then_parks(h):
     h.gh.add_issue(1)
     h.tick()
     h.tick(minutes=181)                     # times out, and the same tick relaunches
-    assert h.state(1) == "building" and h.store.last_run(1)["attempt"] == 2
+    assert h.state(1) == "building" and h.last(1)["attempt"] == 2
     assert len(h.claude.launches) == 2
     h.tick(minutes=181)
     assert h.state(1) == "needs_human"
@@ -201,7 +204,7 @@ def test_build_timeout_retries_then_parks(h):
 
     h.gh.add_label(1, "ready-for-agent")    # human re-arms: counter resets
     h.tick()
-    assert h.state(1) == "building" and h.store.last_run(1)["attempt"] == 1
+    assert h.state(1) == "building" and h.last(1)["attempt"] == 1
     assert "needs-human" not in h.gh.issues[1]["labels"]
 
 
@@ -266,12 +269,12 @@ def test_merge_refusal_is_reported_once(h):
 def test_local_label_routes_to_the_vps_and_detects_exit(h):
     h.gh.add_issue(1, labels=("ready-for-agent", "runner:vps"))
     h.tick()
-    assert h.store.last_run(1)["provider"] == "local"
+    assert h.last(1)["provider"] == "local"
     h.local.dead = True
     h.tick()                                # attempt 1 fails, attempt 2 starts
     h.tick()
     assert h.state(1) == "needs_human"
-    assert "exited without opening" in h.store.last_run(1)["error"]
+    assert "exited without opening" in h.last(1)["error"]
 
 
 def test_weights_and_forced_label(h):
@@ -286,3 +289,46 @@ def test_weights_and_forced_label(h):
 def test_parsers():
     assert blockers("Blocked by #4 and https://github.com/o/r/issues/7\nsee #9") == {4, 7}
     assert closing_re(12).search("Closes #12") and not closing_re(12).search("Closes #123")
+
+
+def test_repos_share_one_store_and_one_capacity(tmp_path):
+    a = Harness(tmp_path, repo="o/a")
+    b = Harness(tmp_path, repo="o/b", store=a.store)
+    for n in (1, 2):
+        a.gh.add_issue(n)
+    b.gh.add_issue(1)
+    a.tick()
+    b.tick()
+    assert len(a.claude.launches) == 2 and b.claude.launches == []   # global cap of 2
+    a.gh.open_pr(10, issue=1)
+    a.tick(); a.tick()
+    token = a.store.last_run("o/a", 1)["review_token"]
+    a.gh.prs[10]["comments"].append(f"harness-verdict: approve {token}")
+    a.tick()
+    b.tick()
+    assert b.store.last_run("o/b", 1)["state"] == "building"         # same issue number, other repo
+    assert a.store.last_run("o/a", 1)["state"] == "merged"
+
+
+def test_config_applies_per_repo_overrides(tmp_path):
+    from harness import config
+    path = tmp_path / "h.toml"
+    path.write_text('''
+state_dir = "/tmp/x"
+[providers.claude]
+routine_id = "trig_default"
+token_env = "T"
+[review]
+enabled = false
+[repos."o/a"]
+[repos."o/b"]
+base_branch = "develop"
+providers.claude = { routine_id = "trig_b" }
+''')
+    a, b = config.load(str(path))
+    assert (a.repo, a.base_branch, a.providers["claude"]["routine_id"]) == ("o/a", "main", "trig_default")
+    assert (b.repo, b.base_branch) == ("o/b", "develop")
+    assert b.providers["claude"] == {"routine_id": "trig_b", "token_env": "T"}
+    path.write_text('state_dir = "/tmp/x"\n[repos."o/a"]\nbogus = 1\n')
+    with pytest.raises(ValueError):
+        config.load(str(path))
