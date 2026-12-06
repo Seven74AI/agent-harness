@@ -23,15 +23,22 @@ class Launch:
     url: str = ""
 
 
-def _post_json(url, headers, payload):
+class Busy(LaunchError):
+    """The agent is still working on an earlier run; try again later."""
+
+
+def _post_json(url, headers, payload=None, method="POST"):
+    data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
-        url, data=json.dumps(payload).encode(), method="POST",
+        url, data=data, method=method,
         headers={"Content-Type": "application/json", **headers})
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             return json.loads(resp.read() or b"{}")
     except urllib.error.HTTPError as e:
         detail = e.read().decode(errors="replace")[:300]
+        if e.code == 409:
+            raise Busy(f"HTTP 409: {detail}") from e
         raise LaunchError(f"HTTP {e.code}: {detail}") from e
     except (urllib.error.URLError, TimeoutError, ValueError) as e:
         raise LaunchError(str(e)) from e
@@ -73,7 +80,12 @@ class ClaudeCloud:
 
 
 class CursorCloud:
-    """Cursor cloud agent, started through the Cloud Agents API (v1)."""
+    """Cursor (now Grok Build) cloud agent, started through the Cloud Agents API (v1).
+
+    Unlike a Claude session, the agent stops once its run is done: it does not watch
+    its pull request. The dispatcher sends it follow-up runs instead (CI failures,
+    review findings), and asks the API which PR it opened.
+    """
 
     name = "cursor"
 
@@ -87,19 +99,49 @@ class CursorCloud:
             repo["prUrl"] = f"https://github.com/{self.cfg.repo}/pull/{pr}"
         else:
             repo["startingRef"] = self.cfg.base_branch
-        payload = {"prompt": {"text": prompt}, "repos": [repo], "autoCreatePR": pr is None}
+        payload = {"prompt": {"text": prompt}, "repos": [repo], "autoCreatePR": pr is None,
+                   "skipReviewerRequest": True}
         if self.settings.get("model"):
             payload["model"] = {"id": self.settings["model"]}
             params = self.settings.get("model_params") or {}
             if params:  # e.g. a reasoning-effort setting; ids come from GET /v1/models
                 payload["model"]["params"] = [{"id": k, "value": v} for k, v in params.items()]
-        data = _post_json(
-            self.settings.get("api_url", "https://api.cursor.com") + "/v1/agents",
-            {"Authorization": f"Bearer {_secret(self.settings, 'api_key_env')}"}, payload)
+        data = self._call("/v1/agents", payload)
         agent = data.get("agent") or {}
         if not agent.get("id"):
             raise LaunchError(f"unexpected response: {json.dumps(data)[:300]}")
         return Launch(agent["id"], agent.get("url", ""))
+
+    def _call(self, path, payload=None, method="POST"):
+        return _post_json(self.settings.get("api_url", "https://api.cursor.com") + path,
+                          {"Authorization": f"Bearer {_secret(self.settings, 'api_key_env')}"},
+                          payload, method)
+
+    def follow_up(self, external_id, text):
+        """Start a new run of the same agent, with its conversation and workspace.
+
+        Raises Busy while an earlier run is still going (HTTP 409 agent_busy).
+        """
+        self._call(f"/v1/agents/{external_id}/runs", {"prompt": {"text": text[:65536]}})
+
+    def find_pr(self, external_id):
+        """Number of the pull request the agent's latest run opened on this repo, or None."""
+        try:
+            agent = self._call(f"/v1/agents/{external_id}", method="GET")
+            agent = agent.get("agent", agent)
+            run_id = agent.get("latestRunId")
+            if not run_id:
+                return None
+            run = self._call(f"/v1/agents/{external_id}/runs/{run_id}", method="GET")
+            run = run.get("run", run)
+        except LaunchError:
+            return None
+        prefix = f"https://github.com/{self.cfg.repo}/pull/"
+        for branch in (run.get("git") or {}).get("branches") or []:
+            url = branch.get("prUrl") or ""
+            if url.lower().startswith(prefix.lower()) and url[len(prefix):].isdigit():
+                return int(url[len(prefix):])
+        return None
 
     def exited(self, external_id):
         return False

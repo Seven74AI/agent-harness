@@ -178,6 +178,7 @@ function activeCard(r) {
        el("span", {class: "muted"}, ` (no change for ${ago(r.updated_s)})`)),
     el("div", {class: "links", style: "margin-top:8px"},
       link(r.session_url, "Agent session ↗"),
+      link(r.log_url, "Agent log ↗"),
       link(r.pr_url, `Pull request #${r.pr} ↗`),
       link(r.review_url, `Review ${r.review_rounds} by ${r.review_provider} ↗`)));
 }
@@ -225,7 +226,8 @@ function render(d) {
     d.recent.map(r => [
       el("span", {}, link(r.issue_url, `${r.repo}#${r.issue}`), " ", r.title),
       status(r.state), r.provider, ago(r.duration_s), ago(r.updated_s) + " ago",
-      el("span", {}, r.error, r.error && r.pr_url && " · ", link(r.pr_url, `PR #${r.pr} ↗`)),
+      el("span", {}, r.error, r.error && r.pr_url && " · ", link(r.pr_url, `PR #${r.pr} ↗`),
+         (r.error || r.pr_url) && r.log_url && " · ", link(r.log_url, "log ↗")),
     ]), "No finished runs yet.");
 
   table($("providers"),

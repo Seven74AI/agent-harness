@@ -38,6 +38,11 @@ ready-for-agent ──launch──> building ──PR opened──> pr_open ─�
   Re-add `ready-for-agent` to start over.
 - A provider outage (auth, quota, HTTP error) does not count against the
   issue. Launches pause for `pause_minutes` and you are notified.
+- When CI fails on a Cursor-built PR, the failed GitHub Actions jobs are run
+  once more before the agent is told. If they pass, the test was flaky: the PR
+  goes on to review and you are notified, so the test can be fixed. Set
+  `rerun_failed_ci = false` to turn this off. Claude builds are not re-run: a
+  Claude session reacts to CI on its own PR first.
 - A review with no verdict after `review_timeout_minutes` is requested again,
   and counts as a round.
 - An issue whose body has a `Blocked by #N` line is skipped while #N is open.
@@ -54,6 +59,7 @@ Each repo the harness works on gets a `[repos."owner/name"]` table in
 | `weights`, `fallback` | routing |
 | `review_enabled`, `review_provider`, `max_review_rounds` | review |
 | `merge_method`, `require_checks` | merge |
+| `rerun_failed_ci` | CI re-run before a Cursor follow-up |
 | `max_attempts`, `build_timeout_minutes`, `pr_timeout_minutes`, `review_timeout_minutes` | retries and timeouts |
 | `providers.<name>` | any provider setting, e.g. the repo's own Claude task |
 
@@ -172,7 +178,7 @@ label, comment and merge on every target repo. No Python dependencies.
      (`.cursor/environment.json`, secrets), and create an API key.
    - Put the key in the environment variable named by `api_key_env`.
 4. **Local runner** (optional): the `command` in `[providers.local]` runs in a
-   fresh clone under `workdir`. The agent CLI must be logged in for the service user.
+   fresh clone under `workdir`. See [Local runner](#local-runner) below.
 5. Copy `harness.example.toml` to `harness.toml` and list your repos in it.
 6. Put the secrets in an environment file readable only by the service user,
    then install the systemd unit from `agent-harness.service.example`.
@@ -198,7 +204,15 @@ health, builds in flight with their stage (build, CI, review, merge) and links
 to the agent session and pull request, recent results, a per-provider
 comparison, and the event log. It refreshes every 10 seconds.
 
-It reads the dispatcher's database and nothing else: it cannot start, stop or
+Local runs (`runner:vps`) have no session page, so their card links to an
+**Agent log** page instead. It shows the agent's messages, the commands it ran
+with their output, and the final result, refreshing every 5 seconds. It serves
+only `run-<n>.log` files directly in the configured `providers.local.workdir`,
+and the end of a long log (512 KB). A log holds everything the agent read and
+printed, secrets included if it read any, so treat the page like the logs on the
+VPS.
+
+It reads the dispatcher's database and the local run logs and nothing else: it cannot start, stop or
 change anything, and it holds no secrets. It listens on `127.0.0.1:8787` by
 default and refuses to listen on a public address unless
 `HARNESS_DASHBOARD_PASSWORD` is set.
@@ -236,12 +250,66 @@ The harness does not choose the model for cloud agents; each provider does:
 - Claude's API trigger is a research preview, capped at 30 fires per hour per
   task. Claude cloud sessions expose no status API, so a Claude run shows only
   its session link until its PR appears.
-- The Cursor integration targets the Cloud Agents API v1 (public beta). Cursor
-  was being renamed when this was written, so names in its dashboard may differ.
-- The dispatcher relies on the build agent to follow CI failures and review
-  comments on its own PR. If it does not, the PR times out and is parked.
-- The local runner is not sandboxed by the harness. Run the service as a
-  dedicated non-root user with a token scoped to the target repo.
+- The Cursor integration targets the Cloud Agents API v1 (public beta) at
+  `api.cursor.com`. Cursor is now called Grok Build; its API reference is at
+  docs.grok.com (Build, Agents window, Cloud agent, API). The config still calls
+  the provider `cursor`.
+- A Claude build agent follows CI failures and review comments on its own PR.
+  A Cursor agent stops when its run ends, so the dispatcher sends it a follow-up
+  run (Cloud Agents API, `POST /v1/agents/{id}/runs`) once per failing commit
+  (after one CI re-run, see the run lifecycle) and
+  once per `request_changes` verdict, with the failed checks or the review text.
+  It also asks the API which PR the agent opened, in case Cursor's PR description
+  lacks the `Closes #N` line. If the agent still does not fix the PR, it times
+  out and is parked.
+- The local runner is not sandboxed by the harness. See [Local runner](#local-runner)
+  for what each setup gives the agent access to.
+
+## Local runner
+
+Issues labelled `runner:vps` are built on this machine by an agent CLI (by default
+`claude -p`), in a fresh clone under `providers.local.workdir`. The agent runs as
+the dispatcher's user, with its `gh` and `claude` logins, and that user must be able
+to write to `workdir`.
+
+`claude -p` runs without a person to approve its commands, so any command its
+permission mode does not allow is refused, including `git push` and `gh pr create`.
+Without one of the setups below, the agent ends without a pull request.
+
+**A. Dedicated non-root user (safer).** The service runs as its own user (`User=agent`
+in the unit), and the command lists what the agent may run:
+
+```toml
+command = ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits",
+           "--allowedTools", "Bash(git:*)", "Bash(gh:*)", "Bash(npm:*)", "Bash(npx:*)",
+           "--output-format", "stream-json", "--verbose"]
+```
+
+To restart a service or write outside the clone, grant that one thing through
+sudoers, e.g. `agent ALL=(root) NOPASSWD: /usr/bin/systemctl restart app.service`,
+add `"Bash(sudo -n systemctl restart app.service)"` to `--allowedTools`, and tell
+the agent in `instructions`.
+
+**B. Root, no restriction.** For agents that must change anything on the machine:
+
+1. Log in `claude` and `gh` as root (`sudo -i claude`, `sudo -i gh auth login`).
+2. Run the service as root: `sudo systemctl edit agent-harness`, then
+   `[Service]` / `User=root`.
+3. Add `IS_SANDBOX=1` to the environment file: Claude Code refuses
+   `--dangerously-skip-permissions` as root without it.
+4. Use this command:
+
+   ```toml
+   command = ["claude", "-p", "{prompt}", "--dangerously-skip-permissions",
+              "--output-format", "stream-json", "--verbose"]
+   ```
+
+With B, the agent can read the environment file, the GitHub App key and the `gh`
+login, so it could approve and merge its own pull requests, change the harness,
+or change the machine with no review. Only accounts with write access to the
+repo can add the `runner:vps` label, so a stranger cannot start such a build,
+but the agent still reads untrusted content (the issue, repo files, dependencies).
+Use B only on a machine you would rebuild if an agent went wrong.
 
 ## Tests
 

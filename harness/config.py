@@ -33,6 +33,7 @@ class Config:
     review_provider: str = "other"      # a provider name, or "other" (not the builder)
     verdict_authors: dict = field(default_factory=dict)  # reviewer provider -> GitHub logins
 
+    rerun_failed_ci: bool = True        # before telling a Cursor builder CI failed
     merge_method: str = "squash"
     require_checks: bool = True
 

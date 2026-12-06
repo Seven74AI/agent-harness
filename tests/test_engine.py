@@ -16,6 +16,8 @@ class FakeGitHub:
         self.comments = []
         self.merge_error = None
         self.files = {}
+        self.rerun_count = 0    # workflow runs a re-run would start (0: not GitHub Actions)
+        self.reruns = []
 
     def add_issue(self, n, body="Do the thing.", labels=("ready-for-agent",)):
         self.issues[n] = {"number": n, "title": f"Issue {n}", "body": body,
@@ -53,21 +55,26 @@ class FakeGitHub:
 
     def pr(self, n):
         p = self.prs[n]
-        return {"merged": p["merged"], "state": p["state"], "head": {"sha": p["sha"]},
+        return {"merged": p["merged"], "state": p["state"], "head": {"sha": p["sha"], "ref": f"agent/{n}"},
                 "draft": p.get("draft", False)}
 
-    def checks(self, sha):
-        return next(p["checks"] for p in self.prs.values() if p["sha"] == sha)
+    def check_details(self, sha):
+        state = next(p["checks"] for p in self.prs.values() if p["sha"] == sha)
+        return state, (["tests"] if state == "failed" else [])
 
-    def find_verdict(self, pr, token, authors=None):
+    def rerun_failed(self, sha):
+        self.reruns.append(sha)
+        return self.rerun_count
+
+    def find_verdict_post(self, pr, token, authors=None):
         for entry in self.prs[pr]["comments"]:
             author, body = entry if isinstance(entry, tuple) else ("cursor[bot]", entry)
             if authors and author.lower() not in {a.lower() for a in authors}:
                 continue
             for verdict, found in VERDICT_RE.findall(body):
                 if found == token:
-                    return verdict
-        return None
+                    return verdict, body
+        return None, ""
 
     def merge(self, pr, sha, method):
         if self.merge_error:
@@ -90,13 +97,31 @@ class FakeProvider:
         return self.dead
 
 
+class FollowingProvider(FakeProvider):
+    """Like the Cursor agent: stops after its run, so it is sent follow-ups."""
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.followups, self.busy, self.pr_number = [], False, None
+
+    def follow_up(self, external_id, text):
+        if self.busy:
+            from harness.providers import Busy
+            raise Busy("HTTP 409: agent_busy")
+        self.followups.append((external_id, text))
+
+    def find_pr(self, external_id):
+        return self.pr_number
+
+
 class Harness:
     def __init__(self, tmp_path, repo="o/r", store=None, approving=False, **overrides):
         self.now = 1_000_000.0
         self.cfg = Config(repo=repo, state_dir=str(tmp_path), weights={"claude": 100, "cursor": 0},
                           **overrides)
         self.gh = FakeGitHub()
-        self.claude, self.cursor, self.local = (FakeProvider(n) for n in ("claude", "cursor", "local"))
+        self.claude, self.local = FakeProvider("claude"), FakeProvider("local")
+        self.cursor = FollowingProvider("cursor")
         self.providers = {"claude": self.claude, "cursor": self.cursor, "local": self.local}
         self.store = store or Store(":memory:")
         self.notes = []
@@ -458,9 +483,172 @@ def test_cursor_payload_carries_model_and_params(monkeypatch):
     sent = {}
     monkeypatch.setenv("CK", "k")
     monkeypatch.setattr(providers, "_post_json",
-                        lambda url, headers, payload: sent.update(payload) or {"agent": {"id": "bc-1"}})
+                        lambda url, headers, payload, method="POST": sent.update(payload) or {"agent": {"id": "bc-1"}})
     cfg = Config(repo="o/r", state_dir="/tmp/x")
     providers.CursorCloud(cfg, {"api_key_env": "CK", "model": "m1",
                                 "model_params": {"effort": "medium"}}).launch("p", pr=3)
     assert sent["model"] == {"id": "m1", "params": [{"id": "effort", "value": "medium"}]}
     assert sent["repos"][0]["prUrl"].endswith("/pull/3") and sent["autoCreatePR"] is False
+    assert sent["skipReviewerRequest"] is True
+
+
+# ---- Cursor builds, Claude reviews ---------------------------------------------------
+
+def cursor_build(h, issue=1):
+    h.gh.add_issue(issue, labels=("ready-for-agent", "agent:cursor"))
+    h.tick()
+    assert h.last(issue)["provider"] == "cursor"
+
+
+def test_cursor_build_is_reviewed_by_claude_and_merged(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.tick()
+    h.tick()
+    assert h.last(1)["review_provider"] == "claude" and len(h.claude.launches) == 1
+    h.approve(10)
+    h.tick()
+    assert h.state(1) == "merged" and h.cursor.followups == []
+
+
+def test_review_findings_are_sent_to_the_cursor_agent_once(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.tick(); h.tick()
+    h.approve(10, "request_changes")
+    h.tick(); h.tick()
+    assert len(h.cursor.followups) == 1
+    agent, text = h.cursor.followups[0]
+    assert agent == "cursor-1" and "Looks fine." in text and "agent/10" in text
+    # the agent pushes a fix: new commit, new review, new verdict -> a new follow-up
+    h.gh.prs[10]["sha"] = "bbb2222"
+    h.tick()
+    assert h.last(1)["review_rounds"] == 2
+    h.approve(10, "request_changes")
+    h.tick()
+    assert len(h.cursor.followups) == 2
+
+
+def test_ci_failure_is_sent_to_the_cursor_agent_per_commit(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick(); h.tick(); h.tick()
+    assert len(h.cursor.followups) == 1 and "`tests`" in h.cursor.followups[0][1]
+    h.gh.prs[10]["sha"] = "bbb2222"
+    h.tick()
+    assert len(h.cursor.followups) == 2
+
+
+def test_busy_agent_gets_the_follow_up_on_a_later_tick(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")
+    h.cursor.busy = True
+    h.tick(); h.tick()
+    assert h.cursor.followups == []
+    h.cursor.busy = False
+    h.tick()
+    assert len(h.cursor.followups) == 1
+
+
+def test_claude_builder_gets_no_follow_ups(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick(); h.tick()
+    assert h.last(1)["provider"] == "claude" and h.cursor.followups == []
+
+
+def test_pr_without_closes_line_is_found_through_the_agent(h):
+    cursor_build(h)
+    h.cursor.pr_number = 12
+    h.tick()
+    assert h.state(1) == "pr_open" and h.last(1)["pr"] == 12
+
+
+def test_cursor_find_pr_reads_the_latest_run(monkeypatch):
+    from harness import providers
+    monkeypatch.setenv("CK", "k")
+    replies = {"/v1/agents/bc-1": {"agent": {"id": "bc-1", "latestRunId": "run-2"}},
+               "/v1/agents/bc-1/runs/run-2": {"run": {"git": {"branches": [
+                   {"repoUrl": "https://github.com/o/other", "prUrl": "https://github.com/o/other/pull/4"},
+                   {"repoUrl": "https://github.com/o/r", "prUrl": "https://github.com/o/r/pull/7"}]}}}}
+    monkeypatch.setattr(providers, "_post_json",
+                        lambda url, headers, payload=None, method="POST":
+                        replies[url.removeprefix("https://api.cursor.com")])
+    cfg = Config(repo="o/r", state_dir="/tmp/x")
+    assert providers.CursorCloud(cfg, {"api_key_env": "CK"}).find_pr("bc-1") == 7
+
+
+def test_old_database_gains_the_followup_column(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY, repo TEXT, issue INTEGER, "
+               "provider TEXT, state TEXT, launched_at REAL, updated_at REAL)")
+    db.commit(); db.close()
+    store = Store(str(path))
+    assert "followup_key" in {r["name"] for r in store.db.execute("PRAGMA table_info(runs)")}
+
+
+# ---- running failed CI once more before telling the agent ----------------------------
+
+def failed_cursor_pr(h):
+    h.gh.rerun_count = 1
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick()   # PR found
+    h.tick()   # CI failed: re-run
+    assert h.gh.reruns == ["aaa1111"] and h.cursor.followups == []
+
+
+def test_flaky_ci_is_rerun_and_reported_without_bothering_the_agent(h):
+    failed_cursor_pr(h)
+    assert "running the failed jobs once more" in h.last(1)["note"]
+    h.gh.prs[10]["checks"] = "passed"
+    h.tick()
+    assert h.cursor.followups == [] and h.last(1)["review_provider"] == "claude"
+    assert any("flaky CI" in n and "`tests`" in n for n in h.notes)
+    h.tick()
+    assert sum("flaky CI" in n for n in h.notes) == 1     # reported once
+    assert h.gh.reruns == ["aaa1111"]                     # and re-run once
+
+
+def test_real_ci_failure_reaches_the_agent_after_the_rerun(h):
+    failed_cursor_pr(h)
+    h.tick(minutes=2)    # the old failure may still be listed: keep waiting
+    assert h.cursor.followups == []
+    h.tick(minutes=4)    # past the grace period and still failing
+    assert len(h.cursor.followups) == 1 and h.gh.reruns == ["aaa1111"]
+    assert not any("flaky" in n for n in h.notes)
+
+
+def test_new_commit_gets_its_own_rerun(h):
+    failed_cursor_pr(h)
+    h.gh.prs[10]["sha"] = "bbb2222"
+    h.tick()
+    assert h.gh.reruns == ["aaa1111", "bbb2222"]
+
+
+def test_nothing_to_rerun_tells_the_agent_at_once(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")    # rerun_count 0: CI is not GitHub Actions
+    h.tick(); h.tick()
+    assert h.gh.reruns == ["aaa1111"] and len(h.cursor.followups) == 1
+
+
+def test_claude_builds_are_not_rerun(h):
+    h.gh.rerun_count = 1
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick(); h.tick()
+    assert h.gh.reruns == []
+
+
+def test_rerun_can_be_turned_off(tmp_path):
+    h = Harness(tmp_path, rerun_failed_ci=False)
+    h.gh.rerun_count = 1
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick(); h.tick()
+    assert h.gh.reruns == [] and len(h.cursor.followups) == 1

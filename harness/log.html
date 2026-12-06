@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Agent log</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #f6f6f6; --surface: #ffffff; --text: #191919; --muted: #666666;
+  --line: #e7e7e7; --link: #1c5fb0; --code: #f1f1f1;
+  --good: #0aac23; --critical: #dc3c3d; --info: #257de0;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #111111; --surface: #191919; --text: #efefef; --muted: #9c9c9c;
+    --line: #303030; --link: #7db5f5; --code: #222222; --info: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 24px 20px 64px; }
+header { margin-bottom: 16px; }
+h1 { font-size: 18px; margin: 0 0 4px; font-weight: 650; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.muted { color: var(--muted); }
+.bar { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 13px; align-items: center; }
+.spacer { flex: 1; }
+.item { background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px; margin-bottom: 8px; border-left: 4px solid var(--line); }
+.item .kind { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+  color: var(--muted); margin-bottom: 4px; }
+.item pre { margin: 0; white-space: pre-wrap; word-break: break-word;
+  font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.item.text { border-left-color: var(--info); }
+.item.text pre { font: inherit; }
+.item.tool pre { background: var(--code); padding: 6px 8px; border-radius: 4px; }
+.item.output pre { color: var(--muted); max-height: 260px; overflow: auto; }
+.item.error { border-left-color: var(--critical); }
+.item.final { border-left-color: var(--good); }
+.item.final pre { font: inherit; }
+.notice { padding: 10px 12px; border: 1px dashed var(--line); border-radius: 8px; margin-bottom: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="bar"><a href="/">← Dashboard</a></div>
+    <h1 id="title">Agent log</h1>
+    <div class="bar">
+      <span id="status" class="muted"></span>
+      <span id="links" class="bar"></span>
+      <span class="spacer"></span>
+      <label><input type="checkbox" id="follow" checked> Follow the end</label>
+      <label><input type="checkbox" id="outputs" checked> Show command output</label>
+    </div>
+  </header>
+  <div id="log"><div class="notice muted">Loading…</div></div>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const runId = location.pathname.split("/").pop();
+const LABELS = {text: "Agent", tool: "Runs", output: "Output", error: "Error output",
+                final: "Result", system: "Session", raw: "Log"};
+
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k === "class") node.className = v; else node.setAttribute(k, v);
+  }
+  for (const c of children) {
+    if (c === null || c === undefined || c === false) continue;
+    node.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return node;
+}
+const link = (href, text) => href ? el("a", {href, target: "_blank", rel: "noopener noreferrer"}, text) : null;
+
+let shown = -1;
+async function refresh() {
+  let d;
+  try {
+    const resp = await fetch("/api/log/" + encodeURIComponent(runId), {cache: "no-store"});
+    d = await resp.json();
+    if (!resp.ok) throw new Error(d.error || resp.status);
+  } catch (e) {
+    $("status").textContent = "Could not load the log: " + e.message;
+    return;
+  }
+  document.title = `${d.repo}#${d.issue} log`;
+  $("title").replaceChildren(link(d.issue_url, `${d.repo}#${d.issue}`), " ", d.title);
+  const live = d.state === "building" || d.state === "pr_open";
+  $("status").textContent = `${d.state}${d.note ? " · " + d.note : ""}${d.error ? " · " + d.error : ""}`
+    + ` · ${(d.size / 1024).toFixed(0)} KB` + (live ? " · refreshing every 5 s" : "");
+  $("links").replaceChildren(...[link(d.pr_url, "Pull request ↗")].filter(Boolean));
+  if (d.items.length === shown) return;
+  shown = d.items.length;
+  const hideOutput = !$("outputs").checked;
+  const nodes = d.items.filter(i => !(hideOutput && i.kind === "output")).map(i =>
+    el("div", {class: "item " + i.kind},
+      el("div", {class: "kind"}, LABELS[i.kind] || i.kind), el("pre", {}, i.text)));
+  if (d.truncated) nodes.unshift(el("div", {class: "notice muted"},
+    "Showing the end of the log only. The full file is on the VPS."));
+  if (!nodes.length) nodes.push(el("div", {class: "notice muted"}, "The log is empty so far."));
+  $("log").replaceChildren(...nodes);
+  if ($("follow").checked) window.scrollTo(0, document.body.scrollHeight);
+}
+$("outputs").addEventListener("change", () => { shown = -1; refresh(); });
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>
