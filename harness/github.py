@@ -93,9 +93,13 @@ class GitHub:
 
     def checks(self, sha):
         """'passed' | 'failed' | 'pending' | 'none' across check runs and commit statuses."""
+        return self.check_details(sha)[0]
+
+    def check_details(self, sha):
+        """(overall state as in checks(), names of the failed checks)."""
         runs = self._paged(f"commits/{sha}/check-runs", key="check_runs")
         status = self._api("GET", f"commits/{sha}/status") or {}
-        states = []
+        states, failed = [], []
         for c in runs:
             if c["status"] != "completed":
                 states.append("pending")
@@ -103,19 +107,27 @@ class GitHub:
                 states.append("passed")
             else:
                 states.append("failed")
+                failed.append(c.get("name") or "")
         for s in status.get("statuses", []):
-            states.append({"success": "passed", "pending": "pending"}.get(s["state"], "failed"))
+            state = {"success": "passed", "pending": "pending"}.get(s["state"], "failed")
+            states.append(state)
+            if state == "failed":
+                failed.append(s.get("context") or "")
         if not states:
-            return "none"
+            return "none", []
         if "failed" in states:
-            return "failed"
-        return "pending" if "pending" in states else "passed"
+            return "failed", [f for f in failed if f]
+        return ("pending" if "pending" in states else "passed"), []
 
     def find_verdict(self, pr, token, authors=None):
         """First 'harness-verdict: <verdict> <token>' in PR comments or reviews, else None.
 
         With `authors`, only comments posted by one of those GitHub logins count.
         """
+        return self.find_verdict_post(pr, token, authors)[0]
+
+    def find_verdict_post(self, pr, token, authors=None):
+        """(verdict, body of the post carrying it), or (None, "")."""
         allowed = {a.lower() for a in authors} if authors else None
         posts = self._paged(f"issues/{pr}/comments") + self._paged(f"pulls/{pr}/reviews")
         for post in posts:
@@ -124,8 +136,8 @@ class GitHub:
                 continue
             for verdict, found in VERDICT_RE.findall(post.get("body") or ""):
                 if found.lower() == token:
-                    return verdict.lower()
-        return None
+                    return verdict.lower(), post.get("body") or ""
+        return None, ""
 
     def merge(self, pr, sha, method):
         self._api("PUT", f"pulls/{pr}/merge", {"sha": sha, "merge_method": method})

@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 from . import prompts
 from .github import GitHubError
-from .providers import LaunchError
+from .providers import Busy, LaunchError
 
 REPO_FILE = ".agent-harness.toml"
 MAX_INSTRUCTIONS = 4000
@@ -217,12 +217,16 @@ class Engine:
     def advance_building(self, run):
         n, now = run["issue"], self.clock()
         pr = self.gh.find_pr_for_issue(n, iso(run["launched_at"] - 60))
+        provider = self.providers[run["provider"]]
+        if not pr and hasattr(provider, "find_pr"):
+            # The agent opened the PR itself and its description may lack `Closes #N`.
+            pr = provider.find_pr(run["external_id"])
         if pr:
             self.store.update_run(run["id"], now, state="pr_open", pr=pr, pr_opened_at=now,
                                   note="waiting for CI")
             self.log(n, f"PR #{pr} opened")
             return
-        if self.providers[run["provider"]].exited(run["external_id"]):
+        if provider.exited(run["external_id"]):
             self.fail(run, "the agent exited without opening a pull request")
         elif now - run["launched_at"] > self.cfg.build_timeout_minutes * 60:
             self.fail(run, f"no pull request after {self.cfg.build_timeout_minutes} min")
@@ -271,10 +275,12 @@ class Engine:
                                   f"{self.cfg.pr_timeout_minutes} min ({run['note']})")
         if pr.get("draft"):
             return self.note(run, "pull request is a draft; waiting for the agent to mark it ready")
-        sha = pr["head"]["sha"]
-        checks = self.gh.checks(sha)
+        sha, branch = pr["head"]["sha"], pr["head"].get("ref", "")
+        checks, failed = self.gh.check_details(sha)
         if checks == "none" and not self.cfg.require_checks:
             checks = "passed"
+        if checks == "failed":
+            self.follow_up(run, f"ci:{sha}", prompts.ci_failed(self.cfg, pr_number, branch, sha, failed))
         if checks != "passed":
             text = {"failed": "CI failed; waiting for the agent to fix it",
                     "none": "waiting for CI (no checks reported yet)"}.get(checks, "waiting for CI")
@@ -283,15 +289,37 @@ class Engine:
             return self.merge(run, sha)
         if run["review_sha"] != sha:
             return self.request_review(run, sha)
-        verdict = self.gh.find_verdict(pr_number, run["review_token"],
-                                       self.cfg.verdict_authors.get(run["review_provider"]))
+        verdict, review = self.gh.find_verdict_post(
+            pr_number, run["review_token"], self.cfg.verdict_authors.get(run["review_provider"]))
         if verdict == "approve":
             return self.merge(run, sha)
         if verdict == "request_changes":
+            self.follow_up(run, f"review:{sha}",
+                           prompts.changes_requested(self.cfg, pr_number, branch, review))
             return self.note(run, "changes requested; waiting for the agent to push fixes")
         if now - run["review_at"] > self.cfg.review_timeout_minutes * 60:
             self.log(n, "review timed out; requesting a new one")
             self.request_review(run, sha)
+
+    def follow_up(self, run, key, text):
+        """Send the builder one follow-up run per event, if it does not watch its PR itself.
+
+        Claude sessions follow their PR on their own; a Cursor agent stops when its run
+        ends, so CI failures and review findings are sent to it as a new run.
+        """
+        provider = self.providers.get(run["provider"])
+        if run["followup_key"] == key or not hasattr(provider, "follow_up"):
+            return
+        try:
+            provider.follow_up(run["external_id"], text)
+        except Busy:
+            return  # still on an earlier run; try again next tick
+        except LaunchError as e:
+            print(f"#{run['issue']}: follow-up failed, will retry: {e}", flush=True)
+            return
+        self.store.update_run(run["id"], self.clock(), followup_key=key)
+        what = "CI failure" if key.startswith("ci:") else "review findings"
+        self.log(run["issue"], f"sent the {what} to the {run['provider']} agent")
 
     def request_review(self, run, sha):
         n = run["issue"]

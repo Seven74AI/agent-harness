@@ -236,10 +236,17 @@ The harness does not choose the model for cloud agents; each provider does:
 - Claude's API trigger is a research preview, capped at 30 fires per hour per
   task. Claude cloud sessions expose no status API, so a Claude run shows only
   its session link until its PR appears.
-- The Cursor integration targets the Cloud Agents API v1 (public beta). Cursor
-  was being renamed when this was written, so names in its dashboard may differ.
-- The dispatcher relies on the build agent to follow CI failures and review
-  comments on its own PR. If it does not, the PR times out and is parked.
+- The Cursor integration targets the Cloud Agents API v1 (public beta) at
+  `api.cursor.com`. Cursor is now called Grok Build; its API reference is at
+  docs.grok.com (Build, Agents window, Cloud agent, API). The config still calls
+  the provider `cursor`.
+- A Claude build agent follows CI failures and review comments on its own PR.
+  A Cursor agent stops when its run ends, so the dispatcher sends it a follow-up
+  run (Cloud Agents API, `POST /v1/agents/{id}/runs`) once per failing commit and
+  once per `request_changes` verdict, with the failed checks or the review text.
+  It also asks the API which PR the agent opened, in case Cursor's PR description
+  lacks the `Closes #N` line. If the agent still does not fix the PR, it times
+  out and is parked.
 - The local runner is not sandboxed by the harness. Run the service as a
   dedicated non-root user with a token scoped to the target repo.
 

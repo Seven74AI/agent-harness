@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS runs (
     review_url TEXT NOT NULL DEFAULT '',
     review_at REAL,
     review_rounds INTEGER NOT NULL DEFAULT 0,
-    approved_sha TEXT NOT NULL DEFAULT ''
+    approved_sha TEXT NOT NULL DEFAULT '',
+    followup_key TEXT NOT NULL DEFAULT ''   -- last follow-up sent to the builder
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -45,6 +46,10 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        cols = {r["name"] for r in self.db.execute("PRAGMA table_info(runs)")}
+        if "followup_key" not in cols:  # database created by an older version
+            self.db.execute("ALTER TABLE runs ADD COLUMN followup_key TEXT NOT NULL DEFAULT ''")
+            self.db.commit()
 
     def create_run(self, now, **fields):
         fields.update(launched_at=now, updated_at=now)
