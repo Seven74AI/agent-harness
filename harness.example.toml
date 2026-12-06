@@ -16,6 +16,12 @@ trigger = "ready-for-agent"
 building = "agent-building"
 needs_human = "needs-human"
 local = "runner:vps"          # put this on an issue to build it on this machine
+# With `bmad = true` on a repo (see README, "BMad epics and stories"). BMad's defaults:
+# epic = "epic"
+# hitl = "hitl"                 # stories a person takes part in are never built
+# backlog = "backlog"
+# in_progress = "in-progress"
+# review = "review"
 
 [routing]
 # Share of builds per cloud provider. Labels `agent:claude` / `agent:cursor` force one.
@@ -76,6 +82,9 @@ on_merge = true
 # and any provider setting.
 
 [repos."owner/first-repo"]            # uses the shared task
+
+[repos."owner/bmad-repo"]             # tickets come from BMad's GitHub store
+bmad = true
 
 [repos."owner/second-repo"]           # has its own task and settings
 providers.claude = { routine_id = "trig_...", token_env = "CLAUDE_TOKEN_SECOND_REPO" }

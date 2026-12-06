@@ -16,6 +16,8 @@ class FakeGitHub:
         self.comments = []
         self.merge_error = None
         self.files = {}
+        self.subs = {}        # epic -> [story numbers], in the epic's order
+        self.blocks = {}      # n -> [numbers it is blocked by], GitHub's relation
 
     def add_issue(self, n, body="Do the thing.", labels=("ready-for-agent",)):
         self.issues[n] = {"number": n, "title": f"Issue {n}", "body": body,
@@ -31,6 +33,20 @@ class FakeGitHub:
     def issues_with_label(self, label):
         return [{**i, "labels": [{"name": l} for l in i["labels"]]}
                 for _, i in sorted(self.issues.items()) if i["open"] and label in i["labels"]]
+
+    def _view(self, n):
+        i = self.issues[n]
+        return {**i, "labels": [{"name": l} for l in i["labels"]],
+                "state": "open" if i["open"] else "closed"}
+
+    def sub_issues(self, n):
+        return [self._view(s) for s in self.subs.get(n, [])]
+
+    def parent(self, n):
+        return next((self._view(e) for e, subs in self.subs.items() if n in subs), None)
+
+    def open_blockers(self, n):
+        return [b for b in self.blocks.get(n, []) if self.issues[b]["open"]]
 
     def issue_is_open(self, n):
         return self.issues[n]["open"]
@@ -464,3 +480,85 @@ def test_cursor_payload_carries_model_and_params(monkeypatch):
                                 "model_params": {"effort": "medium"}}).launch("p", pr=3)
     assert sent["model"] == {"id": "m1", "params": [{"id": "effort", "value": "medium"}]}
     assert sent["repos"][0]["prUrl"].endswith("/pull/3") and sent["autoCreatePR"] is False
+
+
+# ---- BMad epics and stories ---------------------------------------------------
+
+def bmad_epic(tmp_path, stories=(2, 3), **overrides):
+    """Epic #1 (triggered) with story sub-issues, as BMad's GitHub store publishes them."""
+    h = Harness(tmp_path, bmad=True, review_enabled=False, max_concurrent=5, **overrides)
+    h.gh.add_issue(1, body="R1: shoppers can pay.", labels=("ready-for-agent", "epic", "backlog"))
+    for n in stories:
+        h.gh.add_issue(n, labels=("story", "backlog"))
+    h.gh.subs[1] = list(stories)
+    return h
+
+
+def merge_story(h, n, pr):
+    h.gh.open_pr(pr, issue=n)
+    h.tick()   # PR found
+    h.tick()   # CI green, no review: merged
+    assert h.state(n) == "merged"
+
+
+def test_epic_builds_its_stories_in_dependency_order(tmp_path):
+    h = bmad_epic(tmp_path)
+    h.gh.blocks[3] = [2]
+    h.tick()
+    assert h.last(1) is None                               # the epic itself is never built
+    assert h.state(2) == "building" and h.last(3) is None  # 3 waits on 2
+    prompt = h.claude.launches[0][0]
+    assert "story of epic #1" in prompt and "R1: shoppers can pay." in prompt
+    assert h.gh.issues[2]["labels"] == {"story", "in-progress", "agent-building"}
+    assert h.gh.issues[1]["labels"] == {"ready-for-agent", "epic", "in-progress"}
+
+    h.gh.open_pr(10, issue=2)
+    h.tick()
+    assert "review" in h.gh.issues[2]["labels"] and "in-progress" not in h.gh.issues[2]["labels"]
+    h.tick()
+    assert h.state(2) == "merged" and h.gh.issues[2]["labels"] == {"story"}
+    assert h.state(3) == "building"                        # unblocked by the merge
+
+    merge_story(h, 3, 11)
+    h.tick()
+    assert h.gh.issues[1]["open"]                          # closing an epic is a person's call
+    assert "ready-for-agent" not in h.gh.issues[1]["labels"]
+    assert [c for c in h.gh.comments if c[0] == 1 and "All 2 stories" in c[1]]
+    assert any("Epic #1" in n for n in h.notes)
+    h.tick()
+    assert len([c for c in h.gh.comments if c[0] == 1]) == 1   # said once
+
+
+def test_epic_leaves_hitl_and_parked_stories_to_a_person(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2, 3, 4))
+    h.gh.issues[2]["labels"].add("hitl")
+    h.gh.issues[3]["labels"].add("needs-human")
+    h.tick()
+    h.tick()
+    assert h.last(2) is None and h.last(3) is None and h.state(4) == "building"
+    notes = [c[1] for c in h.gh.comments if c[0] == 1]
+    assert len(notes) == 1 and "#2 (`hitl`)" in notes[0] and "#3 (`needs-human`)" in notes[0]
+
+    h.gh.issues[3]["labels"].add("ready-for-agent")        # a person re-arms the parked story
+    h.tick()
+    assert h.state(3) == "building" and "needs-human" not in h.gh.issues[3]["labels"]
+    assert len(h.claude.launches) == 2                     # started once, not twice
+
+
+def test_story_triggered_alone_gets_its_epic_as_context(tmp_path):
+    h = bmad_epic(tmp_path)
+    h.gh.issues[1]["labels"].discard("ready-for-agent")
+    h.gh.issues[3]["labels"].add("ready-for-agent")
+    h.tick()
+    assert h.last(2) is None and h.state(3) == "building"
+    assert "story of epic #1" in h.claude.launches[0][0]
+
+
+def test_without_bmad_an_epic_label_changes_nothing(h):
+    h.gh.add_issue(1, labels=("ready-for-agent", "epic"))
+    h.gh.add_issue(2)
+    h.gh.blocks[2] = [1]                                   # GitHub's relation always counts
+    h.tick()
+    assert h.state(1) == "building" and h.last(2) is None
+    assert h.gh.issues[1]["labels"] == {"epic", "agent-building"}
+    assert "BMad" not in h.claude.launches[0][0]
