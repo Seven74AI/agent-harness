@@ -98,6 +98,14 @@ class GitHub:
     def check_details(self, sha):
         """(overall state as in checks(), names of the failed checks)."""
         runs = self._paged(f"commits/{sha}/check-runs", key="check_runs")
+        # The same commit can be checked more than once (CI run again, or the branch
+        # reset to an earlier commit): only the newest run of each check counts.
+        newest = {}
+        for c in runs:
+            key = (c.get("app") or {}).get("id"), c.get("name")
+            if key not in newest or c.get("id", 0) > newest[key].get("id", 0):
+                newest[key] = c
+        runs = list(newest.values())
         status = self._api("GET", f"commits/{sha}/status") or {}
         states, failed = [], []
         for c in runs:
