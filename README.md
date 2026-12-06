@@ -45,8 +45,9 @@ ready-for-agent ──launch──> building ──PR opened──> pr_open ─�
   Claude session reacts to CI on its own PR first.
 - A review with no verdict after `review_timeout_minutes` is requested again,
   and counts as a round.
-- An issue whose body has a `Blocked by #N` line is skipped while #N is open.
-  It does not hold up the rest of the queue.
+- An issue whose body has a `Blocked by #N` line, or that GitHub's own "blocked by"
+  relation ties to an open issue, is skipped while that issue is open. It does not hold
+  up the rest of the queue.
 
 ## Repositories
 
@@ -56,6 +57,7 @@ Each repo the harness works on gets a `[repos."owner/name"]` table in
 | Key in the repo's table | Overrides |
 |---|---|
 | `base_branch`, `instructions` | branch PRs target, build instructions |
+| `bmad` | build BMad epics and stories (see below) |
 | `weights`, `fallback` | routing |
 | `review_enabled`, `review_provider`, `max_review_rounds` | review |
 | `merge_method`, `require_checks` | merge |
@@ -104,6 +106,47 @@ For the build environment, keep one setup script in the repo (for example
 
 The build prompt tells agents to update these files when they change how the
 project is installed, built or tested.
+
+## BMad epics and stories
+
+BMad (v7) can keep its tickets in GitHub Issues: an epic is an issue labelled `epic`,
+its stories are sub-issues, prerequisites are "blocked by" relations, and a status label
+(`backlog`, `in-progress`, `review`) says where each ticket is. With `bmad = true` on a
+repo, the harness builds straight from that:
+
+| You do | The harness does |
+|---|---|
+| Put `ready-for-agent` on an **epic** | Builds its open stories, in the epic's order, each once the issues it is blocked by are closed. The epic itself is never built. |
+| Put `ready-for-agent` on one **story** | Builds that story only. |
+
+- Each story is one build and one pull request, with the normal CI, review and merge.
+  The build prompt carries the story and its epic's text.
+- Stories with no open prerequisite run in parallel, up to `max_concurrent`. To force
+  an order, give the later story a prerequisite (`after` in BMad).
+- Status labels follow the build: `in-progress` at launch (on the epic too, for its first
+  story), `review` when the pull request opens, none when it merges and the story closes.
+- A story labelled `hitl` (a person does part of the work) or `needs-human` is left
+  alone, and the epic gets one comment naming the stories that wait on you. Re-add
+  `ready-for-agent` on a parked story to retry it.
+- When every story is merged the harness comments on the epic, notifies you and removes
+  its `ready-for-agent` label. It does not close the epic: BMad leaves that to you,
+  after the closure check.
+
+Setup, per repo:
+
+1. In the repo, ask the BMad product owner to set up the ticket store and choose
+   GitHub. This writes `_bmad/custom/ticketing-store-config.toml` and creates the labels.
+   Commit that file.
+2. Have the epic and its stories published (BMad offers this once the breakdown is agreed).
+3. Set `bmad = true` in the repo's table in `harness.toml`.
+
+Agents work from a clone of the repo. If stories point at planning files (UX, architecture)
+under BMad's output folder, that folder must be committed, not gitignored, or the agent
+has only the issue and epic text to go on. BMad's own board picks up the harness's label
+changes at its next tracker sync.
+
+Label names come from `[labels]` (`epic`, `hitl`, `backlog`, `in_progress`, `review`) if
+your tracker mapping differs from BMad's defaults.
 
 ## Routing
 

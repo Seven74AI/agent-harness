@@ -65,6 +65,28 @@ class GitHub:
     def issue_is_open(self, n):
         return (self._api("GET", f"issues/{n}") or {}).get("state") == "open"
 
+    def _optional(self, path, paged=False):
+        """A read that answers None where the repo or server has no such resource."""
+        try:
+            return self._paged(path) if paged else self._api("GET", path)
+        except GitHubError as e:
+            if "404" in str(e) or "Not Found" in str(e):
+                return None
+            raise
+
+    def sub_issues(self, n):
+        """The issue's sub-issues, open and closed, in the order set on the parent."""
+        return [i for i in self._paged(f"issues/{n}/sub_issues") if "pull_request" not in i]
+
+    def parent(self, n):
+        """The issue this one is a sub-issue of, or None."""
+        return self._optional(f"issues/{n}/parent")
+
+    def open_blockers(self, n):
+        """Numbers of the open issues this one is marked "blocked by" (GitHub's relation)."""
+        items = self._optional(f"issues/{n}/dependencies/blocked_by", paged=True) or []
+        return [i["number"] for i in items if i.get("state") == "open"]
+
     def add_label(self, n, label):
         self._api("POST", f"issues/{n}/labels", {"labels": [label]})
 

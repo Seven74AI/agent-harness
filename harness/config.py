@@ -26,6 +26,14 @@ class Config:
     label_needs_human: str = "needs-human"
     label_local: str = "runner:vps"
 
+    # BMad tickets published to GitHub Issues (see README, "BMad epics and stories").
+    bmad: bool = False
+    label_epic: str = "epic"
+    label_hitl: str = "hitl"            # a person does part of the work: never built
+    label_backlog: str = "backlog"
+    label_in_progress: str = "in-progress"
+    label_review: str = "review"
+
     weights: dict = field(default_factory=lambda: {"claude": 100})
     fallback: bool = False
 
@@ -64,7 +72,8 @@ def load(path):
     if not repos:
         raise ValueError(f"{path}: add at least one [repos.\"owner/name\"] table")
     base = Config(**top)
-    for key in ("trigger", "building", "needs_human", "local"):
+    for key in ("trigger", "building", "needs_human", "local", "epic", "hitl", "backlog",
+                "in_progress", "review"):
         if key in labels:
             setattr(base, f"label_{key}", labels[key])
     base.weights = dict(routing.get("weights", base.weights))
