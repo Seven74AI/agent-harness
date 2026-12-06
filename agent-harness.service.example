@@ -6,6 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 # A dedicated non-root user that is logged in to `gh` (and `claude`, for local runs).
+# For local agents with full access to the machine, use User=root (README, "Local runner").
 User=agent
 WorkingDirectory=/opt/agent-harness
 # CLAUDE_ROUTINE_TOKEN=..., CURSOR_API_KEY=...  (chmod 600)

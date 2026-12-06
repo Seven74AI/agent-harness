@@ -178,7 +178,7 @@ label, comment and merge on every target repo. No Python dependencies.
      (`.cursor/environment.json`, secrets), and create an API key.
    - Put the key in the environment variable named by `api_key_env`.
 4. **Local runner** (optional): the `command` in `[providers.local]` runs in a
-   fresh clone under `workdir`. The agent CLI must be logged in for the service user.
+   fresh clone under `workdir`. See [Local runner](#local-runner) below.
 5. Copy `harness.example.toml` to `harness.toml` and list your repos in it.
 6. Put the secrets in an environment file readable only by the service user,
    then install the systemd unit from `agent-harness.service.example`.
@@ -254,8 +254,54 @@ The harness does not choose the model for cloud agents; each provider does:
   It also asks the API which PR the agent opened, in case Cursor's PR description
   lacks the `Closes #N` line. If the agent still does not fix the PR, it times
   out and is parked.
-- The local runner is not sandboxed by the harness. Run the service as a
-  dedicated non-root user with a token scoped to the target repo.
+- The local runner is not sandboxed by the harness. See [Local runner](#local-runner)
+  for what each setup gives the agent access to.
+
+## Local runner
+
+Issues labelled `runner:vps` are built on this machine by an agent CLI (by default
+`claude -p`), in a fresh clone under `providers.local.workdir`. The agent runs as
+the dispatcher's user, with its `gh` and `claude` logins, and that user must be able
+to write to `workdir`.
+
+`claude -p` runs without a person to approve its commands, so any command its
+permission mode does not allow is refused, including `git push` and `gh pr create`.
+Without one of the setups below, the agent ends without a pull request.
+
+**A. Dedicated non-root user (safer).** The service runs as its own user (`User=agent`
+in the unit), and the command lists what the agent may run:
+
+```toml
+command = ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits",
+           "--allowedTools", "Bash(git:*)", "Bash(gh:*)", "Bash(npm:*)", "Bash(npx:*)",
+           "--output-format", "stream-json", "--verbose"]
+```
+
+To restart a service or write outside the clone, grant that one thing through
+sudoers, e.g. `agent ALL=(root) NOPASSWD: /usr/bin/systemctl restart app.service`,
+add `"Bash(sudo -n systemctl restart app.service)"` to `--allowedTools`, and tell
+the agent in `instructions`.
+
+**B. Root, no restriction.** For agents that must change anything on the machine:
+
+1. Log in `claude` and `gh` as root (`sudo -i claude`, `sudo -i gh auth login`).
+2. Run the service as root: `sudo systemctl edit agent-harness`, then
+   `[Service]` / `User=root`.
+3. Add `IS_SANDBOX=1` to the environment file: Claude Code refuses
+   `--dangerously-skip-permissions` as root without it.
+4. Use this command:
+
+   ```toml
+   command = ["claude", "-p", "{prompt}", "--dangerously-skip-permissions",
+              "--output-format", "stream-json", "--verbose"]
+   ```
+
+With B, the agent can read the environment file, the GitHub App key and the `gh`
+login, so it could approve and merge its own pull requests, change the harness,
+or change the machine with no review. Only accounts with write access to the
+repo can add the `runner:vps` label, so a stranger cannot start such a build,
+but the agent still reads untrusted content (the issue, repo files, dependencies).
+Use B only on a machine you would rebuild if an agent went wrong.
 
 ## Tests
 

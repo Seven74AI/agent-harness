@@ -64,9 +64,16 @@ api_key_env = "CURSOR_API_KEY"
 #                                     # ids and values are listed by GET /v1/models
 
 [providers.local]
-workdir = "/srv/agent-work"
+workdir = "/srv/agent-work"         # must be writable by the service user
+# `claude -p` cannot ask for permission: every command not allowed here is refused,
+# including `git push` and `gh pr create`. Two setups (see "Local runner" in the README):
+#  A. Dedicated non-root user: list the commands the agent may run.
 command = ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits",
+           "--allowedTools", "Bash(git:*)", "Bash(gh:*)", "Bash(npm:*)", "Bash(npx:*)",
            "--output-format", "stream-json", "--verbose"]
+#  B. Service run as root, no restriction (also needs IS_SANDBOX=1 in the environment file):
+# command = ["claude", "-p", "{prompt}", "--dangerously-skip-permissions",
+#            "--output-format", "stream-json", "--verbose"]
 
 [notify]
 url = ""                              # e.g. https://ntfy.sh/<your-topic>; plain-text POST
