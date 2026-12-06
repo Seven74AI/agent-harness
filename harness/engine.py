@@ -21,6 +21,7 @@ from .providers import Busy, LaunchError
 
 REPO_FILE = ".agent-harness.toml"
 MAX_INSTRUCTIONS = 4000
+RERUN_GRACE_SECONDS = 300   # after a CI re-run, how long an old failure may still show
 
 BLOCKED_RE = re.compile(r"blocked\s+by", re.I)
 REF_RE = re.compile(r"(?:#|/issues/)(\d+)")
@@ -279,8 +280,16 @@ class Engine:
         checks, failed = self.gh.check_details(sha)
         if checks == "none" and not self.cfg.require_checks:
             checks = "passed"
+        if checks == "failed" and self.rerun_ci(run, sha, failed):
+            return
         if checks == "failed":
             self.follow_up(run, f"ci:{sha}", prompts.ci_failed(self.cfg, pr_number, branch, sha, failed))
+        if checks == "passed" and run["rerun_sha"] == sha and run["rerun_failed"]:
+            msg = (f"flaky CI on PR #{pr_number}: {run['rerun_failed']} failed, then passed "
+                   "when run again. The test needs fixing.")
+            self.store.update_run(run["id"], self.clock(), rerun_failed="")
+            self.log(n, msg)
+            self.notify(f"#{n}: {msg}")
         if checks != "passed":
             text = {"failed": "CI failed; waiting for the agent to fix it",
                     "none": "waiting for CI (no checks reported yet)"}.get(checks, "waiting for CI")
@@ -300,6 +309,34 @@ class Engine:
         if now - run["review_at"] > self.cfg.review_timeout_minutes * 60:
             self.log(n, "review timed out; requesting a new one")
             self.request_review(run, sha)
+
+    def rerun_ci(self, run, sha, failed):
+        """Run failed CI jobs once more before telling the builder. True while that is pending.
+
+        A flaky test is not the agent's to fix: told about it, an agent changes unrelated
+        code to make it pass. Only builders that are sent follow-ups get this; a Claude
+        session reacts to CI on its own PR before the dispatcher could.
+        """
+        provider = self.providers.get(run["provider"])
+        if not self.cfg.rerun_failed_ci or not hasattr(provider, "follow_up"):
+            return False
+        if run["rerun_sha"] == sha:
+            # GitHub takes a moment to list the new runs; until then the old failure shows.
+            # rerun_failed is empty when there was nothing to re-run.
+            return bool(run["rerun_failed"]) and \
+                self.clock() - (run["rerun_at"] or 0) < RERUN_GRACE_SECONDS
+        names = ", ".join(f"`{f}`" for f in failed[:10]) or "CI"
+        try:
+            count = self.gh.rerun_failed(sha)
+        except GitHubError as e:
+            print(f"#{run['issue']}: re-run failed: {e}", flush=True)
+            count = 0
+        self.store.update_run(run["id"], self.clock(), rerun_sha=sha, rerun_at=self.clock(),
+                              rerun_failed=names if count else "")
+        if not count:
+            return False  # not GitHub Actions, or nothing to re-run: tell the agent now
+        self.note(run, f"CI failed ({names}); running the failed jobs once more")
+        return True
 
     def follow_up(self, run, key, text):
         """Send the builder one follow-up run per event, if it does not watch its PR itself.

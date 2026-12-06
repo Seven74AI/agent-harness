@@ -31,3 +31,17 @@ def test_checks_count_only_the_newest_run_of_each_check(monkeypatch):
     assert gh.check_details("abc") == ("passed", [])
     runs.append({"id": 5, "name": "e2e", "app": app, "status": "in_progress", "conclusion": None})
     assert gh.checks("abc") == "pending"
+
+
+def test_rerun_failed_reruns_only_failed_workflow_runs(monkeypatch):
+    gh = GitHub("o/r")
+    runs = [{"id": 1, "status": "completed", "conclusion": "failure"},
+            {"id": 2, "status": "completed", "conclusion": "success"},
+            {"id": 3, "status": "in_progress", "conclusion": None},
+            {"id": 4, "status": "completed", "conclusion": "timed_out"}]
+    posted = []
+    monkeypatch.setattr(gh, "_paged", lambda path, key=None: runs)
+    monkeypatch.setattr(gh, "_api", lambda method, path, body=None: posted.append((method, path)))
+    assert gh.rerun_failed("abc") == 2
+    assert posted == [("POST", "actions/runs/1/rerun-failed-jobs"),
+                      ("POST", "actions/runs/4/rerun-failed-jobs")]

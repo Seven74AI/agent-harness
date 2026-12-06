@@ -16,6 +16,8 @@ class FakeGitHub:
         self.comments = []
         self.merge_error = None
         self.files = {}
+        self.rerun_count = 0    # workflow runs a re-run would start (0: not GitHub Actions)
+        self.reruns = []
 
     def add_issue(self, n, body="Do the thing.", labels=("ready-for-agent",)):
         self.issues[n] = {"number": n, "title": f"Issue {n}", "body": body,
@@ -59,6 +61,10 @@ class FakeGitHub:
     def check_details(self, sha):
         state = next(p["checks"] for p in self.prs.values() if p["sha"] == sha)
         return state, (["tests"] if state == "failed" else [])
+
+    def rerun_failed(self, sha):
+        self.reruns.append(sha)
+        return self.rerun_count
 
     def find_verdict_post(self, pr, token, authors=None):
         for entry in self.prs[pr]["comments"]:
@@ -582,3 +588,67 @@ def test_old_database_gains_the_followup_column(tmp_path):
     db.commit(); db.close()
     store = Store(str(path))
     assert "followup_key" in {r["name"] for r in store.db.execute("PRAGMA table_info(runs)")}
+
+
+# ---- running failed CI once more before telling the agent ----------------------------
+
+def failed_cursor_pr(h):
+    h.gh.rerun_count = 1
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick()   # PR found
+    h.tick()   # CI failed: re-run
+    assert h.gh.reruns == ["aaa1111"] and h.cursor.followups == []
+
+
+def test_flaky_ci_is_rerun_and_reported_without_bothering_the_agent(h):
+    failed_cursor_pr(h)
+    assert "running the failed jobs once more" in h.last(1)["note"]
+    h.gh.prs[10]["checks"] = "passed"
+    h.tick()
+    assert h.cursor.followups == [] and h.last(1)["review_provider"] == "claude"
+    assert any("flaky CI" in n and "`tests`" in n for n in h.notes)
+    h.tick()
+    assert sum("flaky CI" in n for n in h.notes) == 1     # reported once
+    assert h.gh.reruns == ["aaa1111"]                     # and re-run once
+
+
+def test_real_ci_failure_reaches_the_agent_after_the_rerun(h):
+    failed_cursor_pr(h)
+    h.tick(minutes=2)    # the old failure may still be listed: keep waiting
+    assert h.cursor.followups == []
+    h.tick(minutes=4)    # past the grace period and still failing
+    assert len(h.cursor.followups) == 1 and h.gh.reruns == ["aaa1111"]
+    assert not any("flaky" in n for n in h.notes)
+
+
+def test_new_commit_gets_its_own_rerun(h):
+    failed_cursor_pr(h)
+    h.gh.prs[10]["sha"] = "bbb2222"
+    h.tick()
+    assert h.gh.reruns == ["aaa1111", "bbb2222"]
+
+
+def test_nothing_to_rerun_tells_the_agent_at_once(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")    # rerun_count 0: CI is not GitHub Actions
+    h.tick(); h.tick()
+    assert h.gh.reruns == ["aaa1111"] and len(h.cursor.followups) == 1
+
+
+def test_claude_builds_are_not_rerun(h):
+    h.gh.rerun_count = 1
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick(); h.tick()
+    assert h.gh.reruns == []
+
+
+def test_rerun_can_be_turned_off(tmp_path):
+    h = Harness(tmp_path, rerun_failed_ci=False)
+    h.gh.rerun_count = 1
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick(); h.tick()
+    assert h.gh.reruns == [] and len(h.cursor.followups) == 1

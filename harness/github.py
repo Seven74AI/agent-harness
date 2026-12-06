@@ -127,6 +127,15 @@ class GitHub:
             return "failed", [f for f in failed if f]
         return ("pending" if "pending" in states else "passed"), []
 
+    def rerun_failed(self, sha):
+        """Re-run the failed jobs of the GitHub Actions runs on a commit. Returns how many runs."""
+        runs = self._paged(f"actions/runs?head_sha={sha}", key="workflow_runs")
+        failed = [r for r in runs if r.get("status") == "completed"
+                  and r.get("conclusion") in ("failure", "timed_out")]
+        for r in failed:
+            self._api("POST", f"actions/runs/{r['id']}/rerun-failed-jobs")
+        return len(failed)
+
     def find_verdict(self, pr, token, authors=None):
         """First 'harness-verdict: <verdict> <token>' in PR comments or reviews, else None.
 

@@ -38,6 +38,11 @@ ready-for-agent ──launch──> building ──PR opened──> pr_open ─�
   Re-add `ready-for-agent` to start over.
 - A provider outage (auth, quota, HTTP error) does not count against the
   issue. Launches pause for `pause_minutes` and you are notified.
+- When CI fails on a Cursor-built PR, the failed GitHub Actions jobs are run
+  once more before the agent is told. If they pass, the test was flaky: the PR
+  goes on to review and you are notified, so the test can be fixed. Set
+  `rerun_failed_ci = false` to turn this off. Claude builds are not re-run: a
+  Claude session reacts to CI on its own PR first.
 - A review with no verdict after `review_timeout_minutes` is requested again,
   and counts as a round.
 - An issue whose body has a `Blocked by #N` line is skipped while #N is open.
@@ -54,6 +59,7 @@ Each repo the harness works on gets a `[repos."owner/name"]` table in
 | `weights`, `fallback` | routing |
 | `review_enabled`, `review_provider`, `max_review_rounds` | review |
 | `merge_method`, `require_checks` | merge |
+| `rerun_failed_ci` | CI re-run before a Cursor follow-up |
 | `max_attempts`, `build_timeout_minutes`, `pr_timeout_minutes`, `review_timeout_minutes` | retries and timeouts |
 | `providers.<name>` | any provider setting, e.g. the repo's own Claude task |
 
@@ -242,7 +248,8 @@ The harness does not choose the model for cloud agents; each provider does:
   the provider `cursor`.
 - A Claude build agent follows CI failures and review comments on its own PR.
   A Cursor agent stops when its run ends, so the dispatcher sends it a follow-up
-  run (Cloud Agents API, `POST /v1/agents/{id}/runs`) once per failing commit and
+  run (Cloud Agents API, `POST /v1/agents/{id}/runs`) once per failing commit
+  (after one CI re-run, see the run lifecycle) and
   once per `request_changes` verdict, with the failed checks or the review text.
   It also asks the API which PR the agent opened, in case Cursor's PR description
   lacks the `Closes #N` line. If the agent still does not fix the PR, it times

@@ -10,6 +10,8 @@ build_timeout_minutes = 180   # launch -> PR opened
 pr_timeout_minutes = 720      # PR opened -> merged
 review_timeout_minutes = 60
 max_review_rounds = 3
+rerun_failed_ci = true        # Cursor builds: run failed GitHub Actions jobs once more before
+                              # telling the agent, so a flaky test is not "fixed" by the agent
 
 [labels]
 trigger = "ready-for-agent"

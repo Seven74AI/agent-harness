@@ -4,6 +4,13 @@ import sqlite3
 
 ACTIVE = ("building", "pr_open")
 
+ADDED_COLUMNS = [  # columns added after the first release, as (name, declaration)
+    ("followup_key", "TEXT NOT NULL DEFAULT ''"),
+    ("rerun_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("rerun_at", "REAL"),
+    ("rerun_failed", "TEXT NOT NULL DEFAULT ''"),
+]
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
     id INTEGER PRIMARY KEY,
@@ -28,7 +35,10 @@ CREATE TABLE IF NOT EXISTS runs (
     review_at REAL,
     review_rounds INTEGER NOT NULL DEFAULT 0,
     approved_sha TEXT NOT NULL DEFAULT '',
-    followup_key TEXT NOT NULL DEFAULT ''   -- last follow-up sent to the builder
+    followup_key TEXT NOT NULL DEFAULT '',  -- last follow-up sent to the builder
+    rerun_sha TEXT NOT NULL DEFAULT '',     -- commit whose failed CI jobs were run again
+    rerun_at REAL,
+    rerun_failed TEXT NOT NULL DEFAULT ''   -- checks that failed before that re-run
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
@@ -47,9 +57,10 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
         cols = {r["name"] for r in self.db.execute("PRAGMA table_info(runs)")}
-        if "followup_key" not in cols:  # database created by an older version
-            self.db.execute("ALTER TABLE runs ADD COLUMN followup_key TEXT NOT NULL DEFAULT ''")
-            self.db.commit()
+        for name, decl in ADDED_COLUMNS:  # database created by an older version
+            if name not in cols:
+                self.db.execute(f"ALTER TABLE runs ADD COLUMN {name} {decl}")
+        self.db.commit()
 
     def create_run(self, now, **fields):
         fields.update(launched_at=now, updated_at=now)
