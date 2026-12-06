@@ -35,6 +35,10 @@ def blockers(body):
     return nums
 
 
+def label_names(issue):
+    return [l["name"] for l in issue.get("labels", [])]
+
+
 def iso(ts):
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -178,24 +182,105 @@ class Engine:
         issues = self.gh.issues_with_label(self.cfg.label_trigger)
         if issues:
             self.load_repo_settings()
-        for issue in issues:
+        seen = set()
+        for issue, epic in self.candidates(issues):
             if capacity <= 0:
                 break
             n = issue["number"]
+            if n in seen:
+                continue
+            seen.add(n)
             last = self.store.last_run(self.cfg.repo, n)
             if last and last["state"] in ("building", "pr_open"):
                 continue
-            if any(self.gh.issue_is_open(b) for b in blockers(issue.get("body")) if b != n):
+            if (epic is not None and last and last["state"] == "merged"
+                    and self.cfg.label_trigger not in label_names(issue)):
+                continue  # merged but still open (closing it failed): do not build it again
+            if self.blocked(issue):
                 continue
-            if not self.start(issue, last):
+            if self.cfg.bmad and epic is None:
+                parent = self.gh.parent(n)
+                if parent and self.cfg.label_epic in label_names(parent):
+                    epic = parent
+            if not self.start(issue, last, epic):
                 break  # provider outage: stop launching this tick
             capacity -= 1
 
-    def start(self, issue, last):
+    def blocked(self, issue):
+        """Open prerequisites: `Blocked by #N` lines in the body, or GitHub's own relation."""
+        n = issue["number"]
+        if any(self.gh.issue_is_open(b) for b in blockers(issue.get("body")) if b != n):
+            return True
+        return bool(self.gh.open_blockers(n))
+
+    # ---- BMad epics ----------------------------------------------------------
+
+    def candidates(self, issues):
+        """(issue, epic) pairs to consider, in queue order. A triggered epic is never
+        built itself: it stands for its stories."""
+        for issue in issues:
+            if self.cfg.bmad and self.cfg.label_epic in label_names(issue):
+                for story in self.epic_stories(issue):
+                    yield story, issue
+            else:
+                yield issue, None
+
+    def epic_stories(self, epic):
+        """The epic's sub-issues that an agent may build now, in the epic's order."""
+        n = epic["number"]
+        subs = self.gh.sub_issues(n)
+        if not subs:
+            self.epic_note(n, "⚠️ This epic has no sub-issues, so there is nothing to build. "
+                              "Publish its stories as sub-issues.")
+            return []
+        open_subs = [s for s in subs if s.get("state") == "open"]
+        if not open_subs:
+            self._safe(self.gh.remove_label, n, self.cfg.label_trigger)
+            if self.epic_note(n, f"✅ All {len(subs)} stories of this epic are merged. The epic is "
+                                 "left open: check it against its `Done when`, then close it."):
+                self.notify(f"Epic #{n}: all {len(subs)} stories merged; ready for your closure check")
+            return []
+        ready, held = [], []
+        for story in open_subs:
+            labels = label_names(story)
+            if self.cfg.label_epic in labels:
+                continue  # a nested epic needs its own trigger label
+            if self.cfg.label_hitl in labels:
+                held.append(f"#{story['number']} (`{self.cfg.label_hitl}`)")
+            elif self.cfg.label_needs_human in labels and self.cfg.label_trigger not in labels:
+                held.append(f"#{story['number']} (`{self.cfg.label_needs_human}`)")
+            else:
+                ready.append(story)
+        self.epic_note(n, f"⏸️ Waiting on a person for: {', '.join(held)}. The other stories "
+                          "carry on where they do not depend on these." if held else "")
+        return ready
+
+    def epic_note(self, n, text):
+        """Comment on the epic when its situation changes; True if it did."""
+        key = f"epic_note:{self.cfg.repo}#{n}"
+        if self.store.get_meta(key) == text:
+            return False
+        self.store.set_meta(key, text)
+        if text:
+            self._safe(self.gh.comment, n, text)
+            self.log(n, text)
+        return bool(text)
+
+    def set_status(self, n, label):
+        """Move a BMad ticket to one status label (None: clear them, before closing)."""
+        if not self.cfg.bmad:
+            return
+        for other in (self.cfg.label_backlog, self.cfg.label_in_progress, self.cfg.label_review):
+            if other != label:
+                self._safe(self.gh.remove_label, n, other)
+        if label:
+            self._safe(self.gh.add_label, n, label)
+
+    def start(self, issue, last, epic=None):
         n, title = issue["number"], issue.get("title") or ""
-        labels = [l["name"] for l in issue.get("labels", [])]
+        labels = label_names(issue)
         attempt = last["attempt"] + 1 if last and last["state"] == "failed" else 1
-        prompt = prompts.build(self.cfg, n, title, issue.get("body"))
+        prompt = prompts.build(self.cfg, n, title, issue.get("body"), epic)
         try:
             name, launch = self._launch(self.route(labels), prompt)
         except LaunchError as e:
@@ -207,6 +292,9 @@ class Engine:
         self._safe(self.gh.add_label, n, self.cfg.label_building)
         self._safe(self.gh.remove_label, n, self.cfg.label_trigger)
         self._safe(self.gh.remove_label, n, self.cfg.label_needs_human)
+        self.set_status(n, self.cfg.label_in_progress)
+        if epic and self.cfg.label_backlog in label_names(epic):
+            self.set_status(epic["number"], self.cfg.label_in_progress)
         where = f": {launch.url}" if launch.url.startswith("http") else ""
         self._safe(self.gh.comment, n,
                    f"🤖 Build started with `{name}` (attempt {attempt}/{self.cfg.max_attempts}){where}")
@@ -225,6 +313,7 @@ class Engine:
         if pr:
             self.store.update_run(run["id"], now, state="pr_open", pr=pr, pr_opened_at=now,
                                   note="waiting for CI")
+            self.set_status(n, self.cfg.label_review)
             self.log(n, f"PR #{pr} opened")
             return
         if provider.exited(run["external_id"]):
@@ -402,6 +491,7 @@ class Engine:
         n = run["issue"]
         self.store.update_run(run["id"], self.clock(), state="merged", note="")
         self._safe(self.gh.remove_label, n, self.cfg.label_building)
+        self.set_status(n, None)
         self._safe(self.gh.close_issue, n)
         self.log(n, f"PR #{run['pr']} merged")
         if self.cfg.notify_on_merge:
