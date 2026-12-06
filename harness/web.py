@@ -1,7 +1,8 @@
 """Read-only web dashboard: `python -m harness -c harness.toml web`.
 
-Serves one page and one JSON endpoint from the dispatcher's SQLite state. It never
-writes to the database and never talks to GitHub or the providers.
+Serves the dashboard and its JSON from the dispatcher's SQLite state, plus a page per
+local run that shows the agent's log. It never writes anything and never talks to
+GitHub or the providers.
 """
 
 import base64
@@ -9,12 +10,16 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import sqlite3
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DAY = 86400
+LOG_NAME = re.compile(r"run-\d+\.log")
+LOG_TAIL = 512 * 1024       # bytes of a log shown at most (its end)
+ITEM_MAX = 4000             # characters of one message or tool result shown at most
 
 
 def stage(run):
@@ -38,6 +43,7 @@ def _run(row, now):
     out["issue_url"] = f"https://github.com/{repo}/issues/{row['issue']}"
     out["pr_url"] = f"https://github.com/{repo}/pull/{row['pr']}" if row["pr"] else ""
     out["session_url"] = row["url"] if row["url"].startswith("https://") else ""
+    out["log_url"] = f"/log/{row['id']}" if LOG_NAME.fullmatch(os.path.basename(row["url"])) else ""
     out["review_url"] = row["review_url"] if row["review_url"].startswith("https://") else ""
     out["age_s"] = int(now - row["launched_at"])
     out["updated_s"] = int(now - row["updated_at"])
@@ -45,6 +51,108 @@ def _run(row, now):
     if row["state"] in ("building", "pr_open"):
         out["stage"], out["attention"] = stage(row)
     return out
+
+
+def log_dirs(cfgs):
+    """Directories local runs write their logs to, as configured."""
+    return {os.path.realpath(c.providers["local"]["workdir"]) for c in cfgs
+            if c.providers.get("local", {}).get("workdir")}
+
+
+def _clip(text):
+    text = text if isinstance(text, str) else json.dumps(text, ensure_ascii=False)
+    return text if len(text) <= ITEM_MAX else text[:ITEM_MAX] + f"\n… ({len(text) - ITEM_MAX} more characters)"
+
+
+def _tool_input(name, data):
+    for key in ("command", "file_path", "pattern", "url", "description"):
+        if isinstance(data, dict) and data.get(key):
+            return f"{name}: {data[key]}"
+    return f"{name}: {_clip(data)}"
+
+
+def log_items(text):
+    """A `claude -p --output-format stream-json` log as readable items {kind, text}.
+
+    Lines that are not JSON (another agent CLI, or errors) are shown as they are.
+    """
+    items = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            items.append({"kind": "raw", "text": _clip(line)})
+            continue
+        if not isinstance(event, dict):
+            items.append({"kind": "raw", "text": _clip(line)})
+            continue
+        kind = event.get("type")
+        content = (event.get("message") or {}).get("content")
+        if kind == "system" and event.get("subtype") == "init":
+            items.append({"kind": "system",
+                          "text": f"Session started ({event.get('model', 'unknown model')}) "
+                                  f"in {event.get('cwd', '?')}"})
+        elif kind == "assistant" and isinstance(content, list):
+            for part in content:
+                if part.get("type") == "text" and part.get("text", "").strip():
+                    items.append({"kind": "text", "text": _clip(part["text"].strip())})
+                elif part.get("type") == "tool_use":
+                    items.append({"kind": "tool",
+                                  "text": _tool_input(part.get("name", "tool"), part.get("input"))})
+        elif kind == "user" and isinstance(content, list):
+            for part in content:
+                if part.get("type") != "tool_result":
+                    continue
+                out = part.get("content")
+                if isinstance(out, list):
+                    out = "\n".join(p.get("text", "") for p in out if isinstance(p, dict))
+                items.append({"kind": "error" if part.get("is_error") else "output",
+                              "text": _clip(out or "(no output)")})
+        elif kind == "result":
+            cost = event.get("total_cost_usd")
+            secs = int((event.get("duration_ms") or 0) / 1000)
+            head = (f"Finished: {event.get('subtype', '')}, {event.get('num_turns', '?')} turns, "
+                    f"{secs // 60} min {secs % 60} s" + (f", ${cost:.2f}" if cost else ""))
+            items.append({"kind": "final", "text": head + ("\n\n" + _clip(event["result"])
+                                                           if event.get("result") else "")})
+    return items
+
+
+def read_log(db_path, cfgs, run_id):
+    """The run's log as data for the log page, or None if there is no such log to show.
+
+    Only `run-<n>.log` files directly in a configured local workdir are served, so a
+    value in the database can never make the page read another file.
+    """
+    db = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    db.row_factory = sqlite3.Row
+    try:
+        row = db.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    finally:
+        db.close()
+    if row is None or not LOG_NAME.fullmatch(os.path.basename(row["url"])):
+        return None
+    path = os.path.realpath(row["url"])
+    if os.path.dirname(path) not in log_dirs(cfgs):
+        return None
+    try:
+        with open(path, "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - LOG_TAIL))
+            data = f.read()
+    except OSError:
+        return None
+    if size > LOG_TAIL:
+        data = data.split(b"\n", 1)[-1]   # drop the partial first line
+    return {"repo": row["repo"], "issue": row["issue"], "title": row["title"],
+            "state": row["state"], "note": row["note"], "error": row["error"],
+            "issue_url": f"https://github.com/{row['repo']}/issues/{row['issue']}",
+            "pr_url": f"https://github.com/{row['repo']}/pull/{row['pr']}" if row["pr"] else "",
+            "size": size, "truncated": size > LOG_TAIL,
+            "items": log_items(data.decode("utf-8", errors="replace"))}
 
 
 def snapshot(db_path, cfgs, now=None):
@@ -108,6 +216,8 @@ def serve(cfgs, host, port):
     db_path = cfgs[0].db_path
     with open(os.path.join(HERE, "dashboard.html"), "rb") as f:
         page = f.read()
+    with open(os.path.join(HERE, "log.html"), "rb") as f:
+        log_page = f.read()
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code, body, ctype, extra=()):
@@ -147,6 +257,17 @@ def serve(cfgs, host, port):
                 except sqlite3.Error as e:
                     return self._send(503, json.dumps({"error": str(e)}).encode(), "application/json")
                 return self._send(200, body, "application/json")
+            match = re.fullmatch(r"/(api/)?log/(\d+)", self.path)
+            if match and not match.group(1):
+                return self._send(200, log_page, "text/html; charset=utf-8")
+            if match:
+                try:
+                    data = read_log(db_path, cfgs, int(match.group(2)))
+                except sqlite3.Error as e:
+                    return self._send(503, json.dumps({"error": str(e)}).encode(), "application/json")
+                if data is None:
+                    return self._send(404, b'{"error": "no log for this run"}', "application/json")
+                return self._send(200, json.dumps(data).encode(), "application/json")
             self._send(404, b"not found", "text/plain")
 
         def log_message(self, *args):

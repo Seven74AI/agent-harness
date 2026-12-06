@@ -204,7 +204,15 @@ health, builds in flight with their stage (build, CI, review, merge) and links
 to the agent session and pull request, recent results, a per-provider
 comparison, and the event log. It refreshes every 10 seconds.
 
-It reads the dispatcher's database and nothing else: it cannot start, stop or
+Local runs (`runner:vps`) have no session page, so their card links to an
+**Agent log** page instead. It shows the agent's messages, the commands it ran
+with their output, and the final result, refreshing every 5 seconds. It serves
+only `run-<n>.log` files directly in the configured `providers.local.workdir`,
+and the end of a long log (512 KB). A log holds everything the agent read and
+printed, secrets included if it read any, so treat the page like the logs on the
+VPS.
+
+It reads the dispatcher's database and the local run logs and nothing else: it cannot start, stop or
 change anything, and it holds no secrets. It listens on `127.0.0.1:8787` by
 default and refuses to listen on a public address unless
 `HARNESS_DASHBOARD_PASSWORD` is set.
