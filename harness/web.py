@@ -1,8 +1,9 @@
 """Read-only web dashboard: `python -m harness -c harness.toml web`.
 
 Serves the dashboard and its JSON from the dispatcher's SQLite state, plus a page per
-local run that shows the agent's log. It never writes anything and never talks to
-GitHub or the providers.
+local run that shows the agent's log. Its one action is lifting a provider pause
+(POST /api/resume), the same as `harness resume`. It never talks to GitHub or the
+providers, and cannot start, stop or change a build.
 """
 
 import base64
@@ -181,11 +182,12 @@ def snapshot(db_path, cfgs, now=None):
     finally:
         db.close()
     last_tick = float(meta.get("last_tick", 0))
-    paused = float(meta.get("paused_until", 0)) > now
+    paused = [{"provider": k.split(":", 1)[1], "left_s": int(float(v) - now),
+               "reason": meta.get(f"pause_reason:{k.split(':', 1)[1]}", "")}
+              for k, v in sorted(meta.items())
+              if k.startswith("paused_until:") and float(v) > now]
     tick_age = int(now - last_tick) if last_tick else None
-    if paused:
-        health = "paused"
-    elif tick_age is None or tick_age > max(300, 5 * cfg.poll_seconds):
+    if tick_age is None or tick_age > max(300, 5 * cfg.poll_seconds):
         health = "stale"
     else:
         health = "running"
@@ -194,8 +196,7 @@ def snapshot(db_path, cfgs, now=None):
         "repos": [c.repo for c in cfgs],
         "health": health,
         "tick_age_s": tick_age,
-        "pause_reason": meta.get("pause_reason", "") if paused else "",
-        "pause_left_s": int(float(meta.get("paused_until", 0)) - now) if paused else 0,
+        "paused": paused,   # providers whose launches are paused after an outage
         "max_concurrent": cfg.max_concurrent,
         "weights": cfg.weights,
         "week": {"merged": week.get("merged", 0), "needs_human": week.get("needs_human", 0),
@@ -206,6 +207,27 @@ def snapshot(db_path, cfgs, now=None):
         "events": [{"ago_s": int(now - e["ts"]), "repo": e["repo"], "issue": e["issue"],
                     "message": e["message"]} for e in events],
     }
+
+
+def resume(db_path, cfgs, provider):
+    """Lift one provider's pause, as `harness resume <provider>` does. Returns lifted names."""
+    from .store import Store
+    if not any(provider in c.providers for c in cfgs):
+        raise ValueError(f"unknown provider {provider!r}")
+    store = Store(db_path)
+    try:
+        return store.lift_pauses(provider)
+    finally:
+        store.db.close()
+
+
+def same_origin(headers):
+    """True unless the browser says the request comes from another site."""
+    origin = headers.get("Origin")
+    if origin is None:
+        return True
+    host = headers.get("X-Forwarded-Host") or headers.get("Host") or ""
+    return origin.split("://", 1)[-1].rstrip("/") == host.split(",")[0].strip()
 
 
 def serve(cfgs, host, port):
@@ -269,6 +291,30 @@ def serve(cfgs, host, port):
                     return self._send(404, b'{"error": "no log for this run"}', "application/json")
                 return self._send(200, json.dumps(data).encode(), "application/json")
             self._send(404, b"not found", "text/plain")
+
+        def do_POST(self):
+            if not self._authorized():
+                return self._send(401, b"authentication required", "text/plain",
+                                  [("WWW-Authenticate", 'Basic realm="agent-harness"')])
+            if self.path != "/api/resume":
+                return self._send(404, b"not found", "text/plain")
+            # A cross-site page cannot send this header or a JSON body without a CORS
+            # preflight, which this server never answers: the browser blocks the request.
+            if (self.headers.get("X-Harness-Action") != "resume"
+                    or not self.headers.get("Content-Type", "").startswith("application/json")
+                    or not same_origin(self.headers)):
+                return self._send(403, b'{"error": "refused"}', "application/json")
+            try:
+                length = min(int(self.headers.get("Content-Length") or 0), 4096)
+                provider = json.loads(self.rfile.read(length) or b"{}").get("provider")
+                lifted = resume(db_path, cfgs, str(provider))
+            except (ValueError, AttributeError) as e:
+                return self._send(400, json.dumps({"error": str(e)}).encode(), "application/json")
+            except sqlite3.Error as e:
+                return self._send(503, json.dumps({"error": f"cannot write the database: {e}"}).encode(),
+                                  "application/json")
+            print(f"dashboard: pause lifted for {', '.join(lifted) or 'nothing'}", flush=True)
+            return self._send(200, json.dumps({"lifted": lifted}).encode(), "application/json")
 
         def log_message(self, *args):
             pass

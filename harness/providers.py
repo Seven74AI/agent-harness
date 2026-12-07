@@ -27,6 +27,11 @@ class Busy(LaunchError):
     """The agent is still working on an earlier run; try again later."""
 
 
+class Refused(LaunchError):
+    """The provider works but refused this one request (HTTP 400, 404 or 422), e.g. it
+    cannot read the pull request. Says nothing about the provider's health."""
+
+
 def _post_json(url, headers, payload=None, method="POST"):
     data = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(
@@ -39,6 +44,8 @@ def _post_json(url, headers, payload=None, method="POST"):
         detail = e.read().decode(errors="replace")[:300]
         if e.code == 409:
             raise Busy(f"HTTP 409: {detail}") from e
+        if e.code in (400, 404, 422):
+            raise Refused(f"HTTP {e.code}: {detail}") from e
         raise LaunchError(f"HTTP {e.code}: {detail}") from e
     except (urllib.error.URLError, TimeoutError, ValueError) as e:
         raise LaunchError(str(e)) from e

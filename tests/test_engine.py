@@ -102,8 +102,12 @@ class FakeGitHub:
 class FakeProvider:
     def __init__(self, name):
         self.name, self.launches, self.error, self.dead = name, [], None, False
+        self.refuse = None     # message: refuse this request (HTTP 400) without an outage
 
     def launch(self, prompt, pr=None):
+        if self.refuse:
+            from harness.providers import Refused
+            raise Refused(self.refuse)
         if self.error:
             raise LaunchError(self.error)
         self.launches.append((prompt, pr))
@@ -765,3 +769,101 @@ def test_merged_story_left_open_is_not_built_again(tmp_path):
     h.gh.issues[2]["labels"].add("ready-for-agent")              # a person asks for more work
     h.tick()
     assert len(h.claude.launches) == 2
+
+
+
+# ---- per-provider pauses and refusals -------------------------------------------------
+
+def test_outage_pauses_only_that_provider(h):
+    h.gh.add_issue(1)
+    h.gh.add_issue(2, labels=("ready-for-agent", "agent:cursor"))
+    h.claude.error = "HTTP 401: token expired"
+    h.tick()
+    assert h.last(1) is None                          # waits for claude
+    assert h.state(2) == "building" and h.last(2)["provider"] == "cursor"
+    assert h.engine.paused("claude") and not h.engine.paused("cursor")
+    assert len(h.notes) == 1 and "Launches with claude paused" in h.notes[0]
+
+
+def test_weighted_routing_skips_a_paused_provider(tmp_path):
+    h = Harness(tmp_path)
+    h.cfg.weights = {"claude": 50, "cursor": 50}
+    h.store.set_meta("paused_until:claude", h.now + 600)
+    for n in range(1, 3):
+        h.gh.add_issue(n)
+    h.tick()
+    assert {h.last(n)["provider"] for n in (1, 2)} == {"cursor"}
+
+
+def test_refused_review_goes_to_another_provider_without_a_pause(h):
+    h.gh.add_issue(1)                                 # built by claude
+    h.tick()
+    h.gh.open_pr(10, 1)
+    h.cursor.refuse = 'HTTP 400: {"code":"pr_resolution_failed"}'
+    h.tick(); h.tick()
+    run = h.last(1)
+    assert run["review_provider"] == "claude" and len(h.claude.launches) == 2
+    assert not h.engine.paused("cursor") and h.notes == []
+    events = [e["message"] for e in h.store.events(20)]
+    assert any("review handed to claude (the provider that built it" in m for m in events)
+
+
+def test_review_outage_pauses_the_reviewer_and_falls_back(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, 1)
+    h.cursor.error = "HTTP 503"
+    h.tick(); h.tick()
+    assert h.engine.paused("cursor") and h.last(1)["review_provider"] == "claude"
+
+
+def test_review_waits_when_every_provider_is_paused(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, 1)
+    h.store.set_meta("paused_until:cursor", h.now + 600)
+    h.store.set_meta("paused_until:claude", h.now + 600)
+    h.tick(); h.tick()
+    assert h.state(1) == "pr_open" and h.last(1)["review_rounds"] == 0
+    assert h.last(1)["note"].startswith("review waiting for a provider")
+    h.tick(minutes=11)
+    assert h.last(1)["review_rounds"] == 1            # pauses over: the review starts
+
+
+def test_review_refused_by_every_provider_parks_the_pr(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, 1)
+    h.cursor.refuse = h.claude.refuse = "HTTP 404: not found"
+    h.tick(); h.tick()
+    assert h.state(1) == "needs_human" and "no provider would start a review" in h.last(1)["error"]
+
+
+def test_build_refusal_pauses_the_provider_instead_of_parking(h):
+    for n in (1, 2):
+        h.gh.add_issue(n)
+    h.claude.refuse = "HTTP 400: unknown model"       # refuses every build, not just one
+    h.tick()
+    assert h.last(1) is None and h.last(2) is None    # nothing parked
+    assert h.engine.paused("claude") and h.gh.issues[1]["labels"] == {"ready-for-agent"}
+    assert len(h.claude.launches) == 0
+
+
+def test_refused_follow_up_is_not_repeated(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")
+    def refuse(*_):
+        from harness.providers import Refused
+        raise Refused("HTTP 404: agent deleted")
+    h.cursor.follow_up = refuse
+    h.tick(); h.tick(); h.tick()
+    assert h.last(1)["followup_key"] == "ci:aaa1111"
+
+
+def test_lift_pauses(tmp_path):
+    store = Store(":memory:")
+    store.set_meta("paused_until:claude", 9e9)
+    store.set_meta("paused_until:cursor", 9e9)
+    assert store.lift_pauses("cursor") == ["cursor"]
+    assert store.lift_pauses() == ["claude"]
+    assert store.lift_pauses() == []

@@ -18,14 +18,24 @@ def _age(now, ts):
     return f"{minutes}m" if minutes < 120 else f"{minutes // 60}h"
 
 
+def paused_providers(store, now):
+    """(provider, seconds left, reason) for each provider whose launches are paused."""
+    out = []
+    for key, until in sorted(store.meta_with_prefix("paused_until:").items()):
+        name = key.split(":", 1)[1]
+        if float(until) > now:
+            out.append((name, float(until) - now, store.get_meta(f"pause_reason:{name}")))
+    return out
+
+
 def status(cfgs, store, events):
     cfg = cfgs[0]
     now = time.time()
     last = float(store.get_meta("last_tick", "0"))
     print(f"{len(cfgs)} repo(s): {', '.join(c.repo for c in cfgs)}")
     print(f"last tick {_age(now, last)} ago" if last else "never ticked")
-    if float(store.get_meta("paused_until", "0")) > now:
-        print(f"PAUSED: {store.get_meta('pause_reason')}")
+    for name, left, reason in paused_providers(store, now):
+        print(f"PAUSED: {name} for {_age(now, now - left)} more: {reason}")
     active = store.active_runs()
     print(f"\nActive ({len(active)}/{cfg.max_concurrent}):")
     for r in active:
@@ -52,7 +62,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("run", help="run the dispatcher loop")
     sub.add_parser("tick", help="run one dispatcher pass and exit")
-    sub.add_parser("resume", help="lift a launch pause now, after fixing its cause")
+    rs = sub.add_parser("resume", help="lift provider pauses now, after fixing their cause")
+    rs.add_argument("provider", nargs="?", help="only this provider (default: all)")
     web = sub.add_parser("web", help="serve the read-only dashboard")
     web.add_argument("--host", default="127.0.0.1")
     web.add_argument("--port", type=int, default=8787)
@@ -77,8 +88,8 @@ def main(argv=None):
         dashboard.serve(cfgs, args.host, args.port)
         return 0
     if args.command == "resume":
-        store.set_meta("paused_until", 0)
-        print("launch pause lifted")
+        lifted = store.lift_pauses(args.provider)
+        print(f"pause lifted for {', '.join(lifted)}" if lifted else "nothing was paused")
         return 0
 
     engines = [Engine(c, store, GitHub(c.repo), providers.build_all(c), approver=approver(c))

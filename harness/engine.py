@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 
 from . import prompts
 from .github import GitHubError
-from .providers import Busy, LaunchError
+from .providers import Busy, LaunchError, Refused
 
 REPO_FILE = ".agent-harness.toml"
 MAX_INSTRUCTIONS = 4000
@@ -77,17 +77,19 @@ class Engine:
         except GitHubError as e:
             print(f"github: {e}", flush=True)
 
-    # ---- queue pause (provider outage) -------------------------------------
+    # ---- provider pause (outage) -------------------------------------------
 
-    def paused(self):
-        return float(self.store.get_meta("paused_until", "0")) > self.clock()
+    def paused(self, name):
+        """True while launches with this provider are paused after an outage."""
+        return float(self.store.get_meta(f"paused_until:{name}", "0")) > self.clock()
 
-    def pause(self, reason):
+    def pause(self, name, reason):
+        """Stop using one provider for a while. The others carry on."""
         until = self.clock() + self.cfg.pause_minutes * 60
-        self.store.set_meta("paused_until", until)
-        self.store.set_meta("pause_reason", reason)
-        self.log(None, f"launches paused for {self.cfg.pause_minutes} min: {reason}")
-        self.notify(f"Launches paused for {self.cfg.pause_minutes} min: {reason}")
+        self.store.set_meta(f"paused_until:{name}", until)
+        self.store.set_meta(f"pause_reason:{name}", reason)
+        self.log(None, f"{name} paused for {self.cfg.pause_minutes} min: {reason}")
+        self.notify(f"Launches with {name} paused for {self.cfg.pause_minutes} min: {reason}")
 
     # ---- settings kept in the target repo ----------------------------------
 
@@ -127,7 +129,8 @@ class Engine:
         for name in self.providers:
             if f"agent:{name}" in labels:
                 return [name]
-        weighted = {n: w for n, w in self.cfg.weights.items() if w > 0 and n in self.providers}
+        weighted = {n: w for n, w in self.cfg.weights.items()
+                    if w > 0 and n in self.providers and not self.paused(n)}
         if not weighted:
             return []
         first = self.rng.choices(list(weighted), weights=list(weighted.values()))[0]
@@ -144,17 +147,44 @@ class Engine:
             return others[0]
         return builder if builder != "local" else next(iter(self.providers))
 
-    def _launch(self, names, prompt, pr=None):
-        errors = []
+    def reviewers_for(self, builder):
+        """Providers to try for a review, in order: the configured reviewer, then the
+        other cloud providers, the builder's own last (a fresh session, so the review
+        still happens when the only other provider cannot take it)."""
+        first = self.reviewer_for(builder)
+        rest = [n for n in self.providers if n not in (first, builder, "local")]
+        last = [builder] if builder not in (first, "local") else []
+        return [first, *rest, *last]
+
+    def _launch(self, names, prompt, what, pr=None, refusal_is_outage=False):
+        """Start `what` with the first provider in `names` that takes it.
+
+        A provider that fails (auth, quota, outage) is paused on its own; the others
+        carry on. One that refuses this request (Refused, e.g. it cannot read the PR)
+        is only skipped, unless `refusal_is_outage`. The LaunchError raised when none
+        takes it has `refused` set if every provider tried refused the request, so
+        waiting would not help.
+        """
+        errors, refused = [], bool(names)
         for name in names:
             if name not in self.providers:
                 errors.append(f"{name}: not configured")
+                continue
+            if self.paused(name):
+                errors.append(f"{name}: paused")
+                refused = False
                 continue
             try:
                 return name, self.providers[name].launch(prompt, pr=pr)
             except LaunchError as e:
                 errors.append(f"{name}: {e}")
-        raise LaunchError("; ".join(errors) or "no provider available")
+                if isinstance(e, Refused) and not refusal_is_outage:
+                    continue
+                refused = False
+                self.pause(name, f"could not start {what} ({e})")
+        error = LaunchError("; ".join(errors) or "no provider available")
+        error.refused = refused
+        raise error
 
     # ---- tick --------------------------------------------------------------
 
@@ -174,8 +204,6 @@ class Engine:
             print(f"intake: github error, will retry: {e}", flush=True)
 
     def intake(self):
-        if self.paused():
-            return
         capacity = self.cfg.max_concurrent - len(self.store.active_runs())  # all repos
         if capacity <= 0:
             return
@@ -202,9 +230,8 @@ class Engine:
                 parent = self.gh.parent(n)
                 if parent and self.cfg.label_epic in label_names(parent):
                     epic = parent
-            if not self.start(issue, last, epic):
-                break  # provider outage: stop launching this tick
-            capacity -= 1
+            if self.start(issue, last, epic):
+                capacity -= 1
 
     def blocked(self, issue):
         """Open prerequisites: `Blocked by #N` lines in the body, or GitHub's own relation."""
@@ -282,10 +309,13 @@ class Engine:
         attempt = last["attempt"] + 1 if last and last["state"] == "failed" else 1
         prompt = prompts.build(self.cfg, n, title, issue.get("body"), epic)
         try:
-            name, launch = self._launch(self.route(labels), prompt)
-        except LaunchError as e:
-            self.pause(f"could not start a build for #{n} ({e})")
-            return False
+            # A build refusal pauses the provider: it is rarely about one issue (a bad
+            # model name or a disconnected repo refuses them all), and parking would
+            # then empty the queue.
+            name, launch = self._launch(self.route(labels), prompt, f"a build for #{n}",
+                                        refusal_is_outage=True)
+        except LaunchError:
+            return False  # its provider is paused: the issue waits
         now = self.clock()
         self.store.create_run(now, repo=self.cfg.repo, issue=n, title=title, provider=name, state="building",
                               attempt=attempt, external_id=launch.external_id, url=launch.url)
@@ -440,6 +470,10 @@ class Engine:
             provider.follow_up(run["external_id"], text)
         except Busy:
             return  # still on an earlier run; try again next tick
+        except Refused as e:  # e.g. the agent was deleted: asking again will not help
+            self.store.update_run(run["id"], self.clock(), followup_key=key)
+            self.log(run["issue"], f"the {run['provider']} agent refused the follow-up: {e}")
+            return
         except LaunchError as e:
             print(f"#{run['issue']}: follow-up failed, will retry: {e}", flush=True)
             return
@@ -452,14 +486,18 @@ class Engine:
         if run["review_rounds"] >= self.cfg.max_review_rounds:
             return self.park(run, f"PR #{run['pr']} still not approved after "
                                   f"{run['review_rounds']} review rounds")
-        if self.paused():
-            return
         token = secrets.token_hex(8)
         prompt = prompts.review(self.cfg, n, run["pr"], sha, token)
+        names = self.reviewers_for(run["provider"])
         try:
-            name, launch = self._launch([self.reviewer_for(run["provider"])], prompt, pr=run["pr"])
+            name, launch = self._launch(names, prompt, f"a review for PR #{run['pr']}", pr=run["pr"])
         except LaunchError as e:
-            return self.pause(f"could not start a review for PR #{run['pr']} ({e})")
+            if e.refused:
+                return self.park(run, f"no provider would start a review of PR #{run['pr']} ({e})")
+            return self.note(run, f"review waiting for a provider ({e})")
+        if name != names[0]:
+            same = " (the provider that built it: no other could)" if name == run["provider"] else ""
+            self.log(n, f"review handed to {name}{same}; {names[0]} could not take it")
         rounds = run["review_rounds"] + 1
         self.store.update_run(run["id"], self.clock(), review_sha=sha, review_token=token,
                               review_provider=name, review_url=launch.url,

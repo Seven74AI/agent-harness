@@ -109,6 +109,21 @@ class Store:
         row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
+    def meta_with_prefix(self, prefix):
+        rows = self.db.execute("SELECT key, value FROM meta WHERE key LIKE ? ESCAPE '\\'",
+                               (prefix.replace("_", "\\_") + "%",)).fetchall()
+        return {r["key"]: r["value"] for r in rows}
+
+    def lift_pauses(self, provider=None):
+        """End provider pauses (all, or one provider's). Returns the providers lifted."""
+        keys = [k for k, v in self.meta_with_prefix("paused_until:").items()
+                if float(v) > 0 and (provider is None or k == f"paused_until:{provider}")]
+        for key in keys:
+            self.set_meta(key, 0)
+        if provider is None:
+            self.set_meta("paused_until", 0)   # the single pause of older versions
+        return [k.split(":", 1)[1] for k in keys]
+
     def set_meta(self, key, value):
         self.db.execute("INSERT INTO meta (key, value) VALUES (?, ?) "
                         "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
