@@ -36,8 +36,15 @@ ready-for-agent ──launch──> building ──PR opened──> pr_open ─�
 - A PR that is closed, not merged within `pr_timeout_minutes`, or still not
   approved after `max_review_rounds` is parked with the `needs-human` label.
   Re-add `ready-for-agent` to start over.
-- A provider outage (auth, quota, HTTP error) does not count against the
-  issue. Launches pause for `pause_minutes` and you are notified.
+- A provider outage (auth, quota, server error, network) does not count against
+  the issue. That provider is paused for `pause_minutes` and you are notified.
+  The other providers carry on: builds routed to the paused one wait for it, and
+  weighted routing leaves it out.
+- A reviewer that refuses one pull request (HTTP 400, 404 or 422, e.g. it cannot
+  read the PR) is not paused: the review goes to another provider, the builder's
+  own last (a fresh session). If every provider refuses it, the issue is parked.
+  A build refusal pauses the provider instead, since it usually means every build
+  would be refused (a bad model name, a disconnected repo).
 - When CI fails on a Cursor-built PR, the failed GitHub Actions jobs are run
   once more before the agent is told. If they pass, the test was flaky: the PR
   goes on to review and you are notified, so the test can be fixed. Set
@@ -65,8 +72,8 @@ Each repo the harness works on gets a `[repos."owner/name"]` table in
 | `max_attempts`, `build_timeout_minutes`, `pr_timeout_minutes`, `review_timeout_minutes` | retries and timeouts |
 | `providers.<name>` | any provider setting, e.g. the repo's own Claude task |
 
-`max_concurrent` is shared across all repos, and a provider outage pauses
-launches for all of them. An unknown key stops the harness at startup.
+`max_concurrent` is shared across all repos, and a provider outage pauses that
+provider for all of them. An unknown key stops the harness at startup.
 
 Adding a repo means: a table in the config, the labels and CI on the repo (step 1
 below), and access for each provider (steps 2 and 3).
@@ -232,7 +239,8 @@ label, comment and merge on every target repo. No Python dependencies.
 python3 -m harness -c harness.toml status      # active runs, recent results, event log
 python3 -m harness -c harness.toml tick        # one pass, then exit (useful for a first test)
 python3 -m harness -c harness.toml run         # the dispatcher loop (what systemd runs)
-python3 -m harness -c harness.toml resume      # lift a launch pause after fixing its cause
+python3 -m harness -c harness.toml resume      # lift provider pauses after fixing their cause
+python3 -m harness -c harness.toml resume cursor   # only that provider's
 ```
 
 The config path can also come from the `HARNESS_CONFIG` environment variable.
@@ -242,7 +250,7 @@ plain-text POST to `[notify].url`, which works with ntfy.
 
 ## Web dashboard
 
-`python3 -m harness -c harness.toml web` serves a read-only dashboard: dispatcher
+`python3 -m harness -c harness.toml web` serves a dashboard: dispatcher
 health, builds in flight with their stage (build, CI, review, merge) and links
 to the agent session and pull request, recent results, a per-provider
 comparison, and the event log. It refreshes every 10 seconds.
@@ -255,8 +263,13 @@ and the end of a long log (512 KB). A log holds everything the agent read and
 printed, secrets included if it read any, so treat the page like the logs on the
 VPS.
 
-It reads the dispatcher's database and the local run logs and nothing else: it cannot start, stop or
-change anything, and it holds no secrets. It listens on `127.0.0.1:8787` by
+A paused provider shows in a banner with a **Resume** button, the same as
+`harness resume <provider>`. That is the dashboard's only action: otherwise it
+reads the dispatcher's database and the local run logs, cannot start, stop or
+change a build, and holds no secrets. The button needs the dashboard's user to be
+able to write the database. It is refused to requests from other sites (it needs
+a custom header and a JSON body, which a cross-site page cannot send without a
+CORS preflight this server never answers). It listens on `127.0.0.1:8787` by
 default and refuses to listen on a public address unless
 `HARNESS_DASHBOARD_PASSWORD` is set.
 
@@ -274,8 +287,8 @@ To publish it (for example on `build.example.com`):
    }
    ```
 
-The dashboard shows issue titles, session links and error messages, so keep
-it behind a login even though it is read-only.
+The dashboard shows issue titles, session links and error messages, and can lift
+a provider pause, so keep it behind a login.
 
 ## Model and effort
 

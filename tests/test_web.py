@@ -37,10 +37,13 @@ def test_snapshot_reports_health_stages_and_links(tmp_path):
     assert snap["week"]["merged"] == 1 and snap["providers"][0]["builds"] == 3
     assert snap["events"][0]["message"] == "build started"
 
-    store.set_meta("paused_until", now + 600)
-    store.set_meta("pause_reason", "claude: HTTP 401")
+    store.set_meta("paused_until:cursor", now + 600)
+    store.set_meta("pause_reason:cursor", "could not start a review (HTTP 401)")
+    store.set_meta("paused_until:claude", now - 5)                        # over
     snap = web.snapshot(cfg.db_path, [cfg], now)
-    assert snap["health"] == "paused" and snap["pause_reason"] == "claude: HTTP 401"
+    assert snap["health"] == "running"              # one paused provider does not stop it
+    assert snap["paused"] == [{"provider": "cursor", "left_s": 600,
+                               "reason": "could not start a review (HTTP 401)"}]
 
 
 def test_stage_mapping():
@@ -126,3 +129,69 @@ def test_long_log_shows_its_end(tmp_path, monkeypatch):
     data = web.read_log(cfg.db_path, [cfg], run)
     assert data["truncated"] and data["items"][-1]["text"] == "line 99"
     assert all(i["text"].startswith("line ") for i in data["items"])    # no partial first line
+
+
+
+# ---- resume from the dashboard ----------------------------------------------------------
+
+import threading
+import urllib.error
+import urllib.request
+from http.server import ThreadingHTTPServer
+
+
+def test_resume_lifts_one_provider(tmp_path):
+    cfg = Config(repo="o/r", state_dir=str(tmp_path), providers={"claude": {}, "cursor": {}})
+    store = Store(cfg.db_path)
+    store.set_meta("paused_until:cursor", time.time() + 600)
+    store.set_meta("paused_until:claude", time.time() + 600)
+    assert web.resume(cfg.db_path, [cfg], "cursor") == ["cursor"]
+    assert web.snapshot(cfg.db_path, [cfg])["paused"][0]["provider"] == "claude"
+    assert web.resume(cfg.db_path, [cfg], "cursor") == []                # already lifted
+    try:
+        web.resume(cfg.db_path, [cfg], "x'; DROP TABLE runs")
+        raise AssertionError("unknown provider accepted")
+    except ValueError:
+        pass
+
+
+def test_same_origin():
+    assert web.same_origin({})                                           # curl, no Origin
+    assert web.same_origin({"Origin": "https://build.example.com", "Host": "build.example.com"})
+    assert web.same_origin({"Origin": "https://build.example.com", "Host": "127.0.0.1:8787",
+                            "X-Forwarded-Host": "build.example.com"})
+    assert not web.same_origin({"Origin": "https://evil.test", "Host": "build.example.com"})
+
+
+def test_resume_endpoint_over_http(tmp_path, monkeypatch):
+    cfg = Config(repo="o/r", state_dir=str(tmp_path), providers={"cursor": {}})
+    store = Store(cfg.db_path)
+    store.set_meta("paused_until:cursor", time.time() + 600)
+    servers = []
+    monkeypatch.setattr(web, "ThreadingHTTPServer",
+                        lambda addr, handler: servers.append(ThreadingHTTPServer(("127.0.0.1", 0), handler))
+                        or servers[-1])
+    threading.Thread(target=web.serve, args=([cfg], "127.0.0.1", 0), daemon=True).start()
+    for _ in range(100):
+        if servers:
+            break
+        time.sleep(0.02)
+    base = f"http://127.0.0.1:{servers[0].server_address[1]}"
+
+    def post(headers, body=b'{"provider": "cursor"}'):
+        req = urllib.request.Request(base + "/api/resume", data=body, method="POST", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as e:
+            return e.code, None
+
+    good = {"Content-Type": "application/json", "X-Harness-Action": "resume"}
+    assert post({"Content-Type": "application/json"})[0] == 403          # no action header
+    assert post({**good, "Origin": "https://evil.test"})[0] == 403       # another site
+    assert post({**good, "Content-Type": "text/plain"})[0] == 403        # a plain form post
+    assert web.snapshot(cfg.db_path, [cfg])["paused"]                   # still paused
+    assert post(good) == (200, {"lifted": ["cursor"]})
+    assert web.snapshot(cfg.db_path, [cfg])["paused"] == []
+    assert post(good, b'{"provider": "nope"}')[0] == 400
+    servers[0].shutdown()

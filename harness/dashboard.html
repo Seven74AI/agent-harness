@@ -39,6 +39,11 @@ a:hover { text-decoration: underline; }
   border-radius: 8px; }
 .banner.show { display: flex; }
 .banner.critical { border-left-color: var(--critical); }
+.paused-row { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; margin-bottom: 4px; }
+button.action { font: inherit; font-size: 13px; padding: 3px 12px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--text); }
+button.action:hover:not(:disabled) { border-color: var(--link); color: var(--link); }
+button.action:disabled { opacity: .6; cursor: default; }
 
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .tile { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
@@ -191,23 +196,49 @@ function table(target, headers, rows, emptyText) {
       el("td", {class: (headers[i][1] ? "right num" : "") + (headers[i][2] ? " clip" : "")}, c)))))));
 }
 
+function resumeButton(provider) {
+  const button = el("button", {type: "button", class: "action"}, "Resume " + provider);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    button.textContent = "Resuming…";
+    try {
+      const resp = await fetch("/api/resume", {
+        method: "POST", cache: "no-store",
+        headers: {"Content-Type": "application/json", "X-Harness-Action": "resume"},
+        body: JSON.stringify({provider})});
+      const out = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(out.error || resp.status);
+      refresh();
+    } catch (e) {
+      button.disabled = false;
+      button.textContent = "Resume " + provider;
+      alert("Could not resume " + provider + ": " + e.message);
+    }
+  });
+  return button;
+}
+
 function render(d) {
   $("repos").textContent = d.repos.join(" · ");
   $("fresh").textContent = "Updated just now · refreshes every 10 s";
 
   const banner = $("banner");
   banner.className = "banner";
-  if (d.health === "paused") {
-    banner.className = "banner show";
-    $("banner-icon").replaceChildren(status("paused", " "));
-    $("banner-text").replaceChildren(el("strong", {}, `Launches are paused for ${ago(d.pause_left_s)} more. `),
-      d.pause_reason, el("div", {class: "muted"}, "Fix the cause, then run `harness resume` on the VPS."));
-  } else if (d.health === "stale") {
+  if (d.health === "stale") {
     banner.className = "banner show critical";
     $("banner-icon").replaceChildren(status("stale", " "));
     $("banner-text").replaceChildren(el("strong", {}, "The dispatcher is not ticking. "),
       d.tick_age_s === null ? "It has never run." : `Its last pass was ${ago(d.tick_age_s)} ago.`,
       el("div", {class: "muted"}, "Check `systemctl status agent-harness` on the VPS."));
+  } else if (d.paused.length) {
+    banner.className = "banner show";
+    $("banner-icon").replaceChildren(status("paused", " "));
+    $("banner-text").replaceChildren(...d.paused.map(p => el("div", {class: "paused-row"},
+      el("span", {},
+        el("strong", {}, `Launches with ${p.provider} are paused for ${ago(p.left_s)} more. `), p.reason),
+      resumeButton(p.provider))),
+      el("div", {class: "muted"},
+         "The other providers carry on. Fix the cause, then resume (or run `harness resume` on the VPS)."));
   }
 
   const attention = d.active.filter(r => r.attention).length;
