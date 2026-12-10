@@ -771,7 +771,6 @@ def test_merged_story_left_open_is_not_built_again(tmp_path):
     assert len(h.claude.launches) == 2
 
 
-
 # ---- per-provider pauses and refusals -------------------------------------------------
 
 def test_outage_pauses_only_that_provider(h):
@@ -867,3 +866,120 @@ def test_lift_pauses(tmp_path):
     assert store.lift_pauses("cursor") == ["cursor"]
     assert store.lift_pauses() == ["claude"]
     assert store.lift_pauses() == []
+# ---- bounded "no checks" wait, review re-fire -------------------------
+
+class ClaudeFollowingProvider(FakeProvider):
+    """A Claude builder that can receive review follow-ups but reacts to CI itself."""
+
+    follows_ci = True
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.followups = []
+
+    def follow_up(self, external_id, text):
+        self.followups.append((external_id, text))
+
+
+def test_no_checks_reported_parks_after_checks_timeout(tmp_path):
+    h = Harness(tmp_path, checks_timeout_minutes=1)
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1, checks="none")
+    h.tick()                                # PR found -> pr_open
+    h.tick()                                # first advance_pr: records checks_none_at
+    assert h.state(1) == "pr_open"
+    assert h.last(1)["checks_none_at"] is not None
+    h.tick(minutes=2)                       # past the 1-min bound -> park
+    assert h.state(1) == "needs_human"
+    assert "never reported checks" in h.last(1)["error"]
+
+
+def test_checks_arriving_clears_the_none_timestamp(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1, checks="none")
+    h.tick(); h.tick()
+    assert h.last(1)["checks_none_at"] is not None
+    h.gh.prs[10]["checks"] = "passed"       # CI finally reports
+    h.tick()
+    assert h.last(1)["checks_none_at"] is None
+
+
+def test_claude_builder_review_findings_are_refired(tmp_path):
+    h = Harness(tmp_path)
+    claude = ClaudeFollowingProvider("claude")
+    h.providers["claude"] = claude
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1)
+    h.tick(); h.tick()                      # review requested (by cursor, the other provider)
+    assert h.last(1)["review_provider"] == "cursor"
+    h.approve(10, "request_changes")
+    h.tick()
+    assert len(claude.followups) == 1       # review findings re-fired the build
+
+
+def test_claude_builder_ci_failure_is_not_rerun_or_refired(tmp_path):
+    h = Harness(tmp_path)
+    claude = ClaudeFollowingProvider("claude")
+    h.providers["claude"] = claude
+    h.gh.rerun_count = 1
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1, checks="failed")
+    h.tick(); h.tick()
+    assert h.gh.reruns == [] and claude.followups == []     # Claude reacts to CI itself
+    assert h.state(1) == "pr_open"
+
+
+def test_pending_ci_past_the_bound_is_not_parked(tmp_path):
+    h = Harness(tmp_path, checks_timeout_minutes=1)
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1, checks="pending")     # checks exist, just not finished
+    h.tick()
+    h.tick(minutes=10)                              # far past the 1-min "none" bound
+    assert h.state(1) == "pr_open"
+    assert h.last(1)["checks_none_at"] is None      # never treated as "no checks"
+
+
+def test_new_commit_restarts_the_no_checks_clock(tmp_path):
+    h = Harness(tmp_path, checks_timeout_minutes=1)
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1, checks="none")
+    h.tick(); h.tick()                             # first "none" observation, sha aaa1111
+    assert h.last(1)["checks_none_at"] is not None
+    h.gh.prs[10]["sha"] = "bbb2222"                # agent pushes a new commit, still no CI
+    h.tick(minutes=2)                              # past the 1-min bound for the NEW sha
+    assert h.state(1) == "pr_open"                 # clock restarted, not parked
+    assert h.last(1)["checks_none_sha"] == "bbb2222"
+
+
+def test_draft_period_clears_the_no_checks_timestamp(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1, checks="none")
+    h.tick(); h.tick()
+    assert h.last(1)["checks_none_at"] is not None
+    h.gh.prs[10]["draft"] = True
+    h.tick()
+    assert h.last(1)["checks_none_at"] is None     # draft pause no longer counts
+    assert h.state(1) == "pr_open"
+
+
+# ---- real provider classes ----------------------------------------------------------
+
+def test_claude_provider_follows_ci_and_refires_on_follow_up(monkeypatch):
+    from harness import providers
+    sent = {}
+    monkeypatch.setenv("CT", "t")
+    monkeypatch.setattr(providers, "_post_json",
+                        lambda url, headers, payload, method="POST":
+                        sent.update(payload) or {"claude_code_session_id": "sess-2"})
+    cfg = Config(repo="o/r", state_dir="/tmp/x")
+    cc = providers.ClaudeCloud(cfg, {"routine_id": "trig_1", "token_env": "CT"})
+    assert cc.follows_ci is True                   # class attribute, not set by a fake
+    cc.follow_up("sess-1", "review findings here")
+    assert sent["text"] == "review findings here"  # follow_up actually re-fires the routine

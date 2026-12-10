@@ -8,6 +8,7 @@ max_concurrent = 2            # builds in flight at once, across all repos
 max_attempts = 2              # builds that end without a PR before parking the issue
 build_timeout_minutes = 180   # launch -> PR opened
 pr_timeout_minutes = 720      # PR opened -> merged
+checks_timeout_minutes = 60   # first "no checks" observation -> park (require_checks)
 review_timeout_minutes = 60
 max_review_rounds = 3
 rerun_failed_ci = true        # Cursor builds: run failed GitHub Actions jobs once more before

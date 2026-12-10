@@ -69,7 +69,7 @@ Each repo the harness works on gets a `[repos."owner/name"]` table in
 | `review_enabled`, `review_provider`, `max_review_rounds` | review |
 | `merge_method`, `require_checks` | merge |
 | `rerun_failed_ci` | CI re-run before a Cursor follow-up |
-| `max_attempts`, `build_timeout_minutes`, `pr_timeout_minutes`, `review_timeout_minutes` | retries and timeouts |
+| `max_attempts`, `build_timeout_minutes`, `pr_timeout_minutes`, `checks_timeout_minutes`, `review_timeout_minutes` | retries and timeouts |
 | `providers.<name>` | any provider setting, e.g. the repo's own Claude task |
 
 `max_concurrent` is shared across all repos, and a provider outage pauses that
@@ -310,7 +310,12 @@ The harness does not choose the model for cloud agents; each provider does:
   `api.cursor.com`. Cursor is now called Grok Build; its API reference is at
   docs.grok.com (Build, Agents window, Cloud agent, API). The config still calls
   the provider `cursor`.
-- A Claude build agent follows CI failures and review comments on its own PR.
+- A Claude build agent follows CI failures on its own PR (CI is not re-run and
+  CI failures are not re-fired). But its routine-fire session ends once the build
+  finishes, so when the independent reviewer returns `request_changes` the
+  dispatcher re-fires the routine with the review text as a fresh session, which
+  pushes to the same pull request. The build prompt therefore tells the agent to
+  ignore review comments (the harness handles them) and only to watch CI.
   A Cursor agent stops when its run ends, so the dispatcher sends it a follow-up
   run (Cloud Agents API, `POST /v1/agents/{id}/runs`) once per failing commit
   (after one CI re-run, see the run lifecycle) and
@@ -318,6 +323,11 @@ The harness does not choose the model for cloud agents; each provider does:
   It also asks the API which PR the agent opened, in case Cursor's PR description
   lacks the `Closes #N` line. If the agent still does not fix the PR, it times
   out and is parked.
+- With `require_checks = true`, a run whose head commit reports no checks at all
+  is parked after `checks_timeout_minutes` (default 60) as "CI never reported
+  checks". CI that reports a commit status only when it completes (no pending
+  status) and takes longer than that used to merge within the 720-min window; it
+  now parks. Raise `checks_timeout_minutes` for such repos.
 - The local runner is not sandboxed by the harness. See [Local runner](#local-runner)
   for what each setup gives the agent access to.
 

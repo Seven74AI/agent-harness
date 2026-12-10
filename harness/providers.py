@@ -63,6 +63,7 @@ class ClaudeCloud:
     """Claude Code cloud session, started through a scheduled task's API trigger."""
 
     name = "claude"
+    follows_ci = True   # reacts to CI on its own PR; only review findings are re-fired
 
     def __init__(self, cfg, settings):
         self.settings = settings
@@ -81,6 +82,14 @@ class ClaudeCloud:
         if not session:
             raise LaunchError(f"unexpected response: {json.dumps(data)[:300]}")
         return Launch(session, data.get("claude_code_session_url", ""))
+
+    def follow_up(self, external_id, text):
+        """Re-fire the routine so a fresh session acts on the review findings.
+
+        Claude cloud sessions cannot be resumed, so a follow-up is a new routine fire
+        whose payload is the findings; the new session pushes to the same pull request.
+        """
+        self.launch(text)
 
     def exited(self, external_id):
         return False

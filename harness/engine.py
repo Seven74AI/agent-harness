@@ -383,6 +383,27 @@ class Engine:
             return True
         return False
 
+    def _follows_ci(self, run):
+        """Whether the builder reacts to CI on its own PR (no follow-up needed)."""
+        return bool(getattr(self.providers.get(run["provider"]), "follows_ci", False))
+
+    def wait_for_checks(self, run, sha):
+        """`require_checks` is on and zero checks are reported: bound the wait, then park.
+
+        Zero check-runs and zero statuses means CI never started (a GitHub Actions
+        trigger gap), not a pending run. Waiting the full `pr_timeout` hides that, so
+        once this state outlives `checks_timeout_minutes` the run is parked with a
+        distinct reason instead of "not merged after 720 min". The clock restarts when
+        the head commit changes, so a new push gets a fresh grace period.
+        """
+        now = self.clock()
+        if run["checks_none_sha"] != sha:
+            self.store.update_run(run["id"], now, checks_none_at=now, checks_none_sha=sha)
+        elif now - run["checks_none_at"] > self.cfg.checks_timeout_minutes * 60:
+            return self.park(run, f"CI never reported checks after "
+                                  f"{self.cfg.checks_timeout_minutes} min")
+        return self.note(run, "waiting for CI (no checks reported yet)")
+
     def advance_pr(self, run):
         n, pr_number, now = run["issue"], run["pr"], self.clock()
         pr = self.gh.pr(pr_number)
@@ -394,14 +415,20 @@ class Engine:
             return self.park(run, f"PR #{pr_number} not merged after "
                                   f"{self.cfg.pr_timeout_minutes} min ({run['note']})")
         if pr.get("draft"):
+            if run["checks_none_at"] is not None:  # a draft pause must not count against CI
+                self.store.update_run(run["id"], now, checks_none_at=None, checks_none_sha="")
             return self.note(run, "pull request is a draft; waiting for the agent to mark it ready")
         sha, branch = pr["head"]["sha"], pr["head"].get("ref", "")
         checks, failed = self.gh.check_details(sha)
         if checks == "none" and not self.cfg.require_checks:
             checks = "passed"
+        if checks == "none" and self.cfg.require_checks:
+            return self.wait_for_checks(run, sha)
+        if checks != "none" and run["checks_none_at"] is not None:
+            self.store.update_run(run["id"], now, checks_none_at=None, checks_none_sha="")
         if checks == "failed" and self.rerun_ci(run, sha, failed):
             return
-        if checks == "failed":
+        if checks == "failed" and not self._follows_ci(run):
             self.follow_up(run, f"ci:{sha}", prompts.ci_failed(self.cfg, pr_number, branch, sha, failed))
         if checks == "passed" and run["rerun_sha"] == sha and run["rerun_failed"]:
             msg = (f"flaky CI on PR #{pr_number}: {run['rerun_failed']} failed, then passed "
@@ -410,8 +437,7 @@ class Engine:
             self.log(n, msg)
             self.notify(f"#{n}: {msg}")
         if checks != "passed":
-            text = {"failed": "CI failed; waiting for the agent to fix it",
-                    "none": "waiting for CI (no checks reported yet)"}.get(checks, "waiting for CI")
+            text = {"failed": "CI failed; waiting for the agent to fix it"}.get(checks, "waiting for CI")
             return self.note(run, text)
         if not self.cfg.review_enabled:
             return self.merge(run, sha)
@@ -433,11 +459,12 @@ class Engine:
         """Run failed CI jobs once more before telling the builder. True while that is pending.
 
         A flaky test is not the agent's to fix: told about it, an agent changes unrelated
-        code to make it pass. Only builders that are sent follow-ups get this; a Claude
-        session reacts to CI on its own PR before the dispatcher could.
+        code to make it pass. Only builders that are sent follow-ups get this, and a
+        provider that reacts to CI on its own PR (Claude) does not.
         """
         provider = self.providers.get(run["provider"])
-        if not self.cfg.rerun_failed_ci or not hasattr(provider, "follow_up"):
+        if not self.cfg.rerun_failed_ci or not hasattr(provider, "follow_up") \
+                or getattr(provider, "follows_ci", False):
             return False
         if run["rerun_sha"] == sha:
             # GitHub takes a moment to list the new runs; until then the old failure shows.
@@ -460,8 +487,11 @@ class Engine:
     def follow_up(self, run, key, text):
         """Send the builder one follow-up run per event, if it does not watch its PR itself.
 
-        Claude sessions follow their PR on their own; a Cursor agent stops when its run
-        ends, so CI failures and review findings are sent to it as a new run.
+        A Claude session reacts to CI on its own PR (follows_ci) but its routine-fire
+        session ends once the build finishes, so review verdicts — which arrive after
+        CI passes — never reach it and must be re-fired as a fresh session. A Cursor
+        agent stops when its run ends, so CI failures and review findings are both sent
+        to it as a new run.
         """
         provider = self.providers.get(run["provider"])
         if run["followup_key"] == key or not hasattr(provider, "follow_up"):
