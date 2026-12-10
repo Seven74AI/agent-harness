@@ -16,6 +16,7 @@ class Config:
     max_attempts: int = 2
     build_timeout_minutes: int = 180    # launch -> PR opened
     pr_timeout_minutes: int = 720       # PR opened -> merged
+    checks_timeout_minutes: int = 60    # first "no checks" observation -> park (CI never started)
     review_timeout_minutes: int = 60    # review launched -> verdict posted
     max_review_rounds: int = 3
     pause_minutes: int = 15             # queue pause after a provider outage

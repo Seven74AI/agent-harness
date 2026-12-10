@@ -9,6 +9,8 @@ ADDED_COLUMNS = [  # columns added after the first release, as (name, declaratio
     ("rerun_sha", "TEXT NOT NULL DEFAULT ''"),
     ("rerun_at", "REAL"),
     ("rerun_failed", "TEXT NOT NULL DEFAULT ''"),
+    ("checks_none_at", "REAL"),
+    ("checks_none_sha", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 SCHEMA = """
@@ -38,7 +40,9 @@ CREATE TABLE IF NOT EXISTS runs (
     followup_key TEXT NOT NULL DEFAULT '',  -- last follow-up sent to the builder
     rerun_sha TEXT NOT NULL DEFAULT '',     -- commit whose failed CI jobs were run again
     rerun_at REAL,
-    rerun_failed TEXT NOT NULL DEFAULT ''   -- checks that failed before that re-run
+    rerun_failed TEXT NOT NULL DEFAULT '',  -- checks that failed before that re-run
+    checks_none_at REAL,                    -- when CI first reported no checks at all
+    checks_none_sha TEXT NOT NULL DEFAULT ''  -- the head commit that timestamp belongs to
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
