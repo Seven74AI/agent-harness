@@ -13,6 +13,10 @@ def _bmad_rules(cfg):
   your checkout and matter to the change.
 - Do not change the labels or the open/closed state of the issue or of its epic, and do not
   edit their text: the harness tracks their status.
+- Your plan file under `_bmad-output/` is not committed and is lost when this session ends.
+  End the pull request description with a `## Deferred` section. Copy each item of the plan's
+  `deferred` list (summary, location, severity) and each task you left unticked, or write
+  `None.` when there are none. Keep the section current if that list changes later.
 """
 
 

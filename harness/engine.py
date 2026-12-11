@@ -453,7 +453,7 @@ class Engine:
             return self.note(run, "changes requested; waiting for the agent to push fixes")
         if now - run["review_at"] > self.cfg.review_timeout_minutes * 60:
             self.log(n, "review timed out; requesting a new one")
-            self.request_review(run, sha)
+            self.request_review(run, sha, counts=False)
 
     def rerun_ci(self, run, sha, failed):
         """Run failed CI jobs once more before telling the builder. True while that is pending.
@@ -511,9 +511,10 @@ class Engine:
         what = "CI failure" if key.startswith("ci:") else "review findings"
         self.log(run["issue"], f"sent the {what} to the {run['provider']} agent")
 
-    def request_review(self, run, sha):
+    def request_review(self, run, sha, *, counts=True):
+        """Start a review of `sha`. A timed-out review is replaced in place (`counts=False`)."""
         n = run["issue"]
-        if run["review_rounds"] >= self.cfg.max_review_rounds:
+        if counts and run["review_rounds"] >= self.cfg.max_review_rounds:
             return self.park(run, f"PR #{run['pr']} still not approved after "
                                   f"{run['review_rounds']} review rounds")
         token = secrets.token_hex(8)
@@ -528,7 +529,7 @@ class Engine:
         if name != names[0]:
             same = " (the provider that built it: no other could)" if name == run["provider"] else ""
             self.log(n, f"review handed to {name}{same}; {names[0]} could not take it")
-        rounds = run["review_rounds"] + 1
+        rounds = run["review_rounds"] + (1 if counts else 0)
         self.store.update_run(run["id"], self.clock(), review_sha=sha, review_token=token,
                               review_provider=name, review_url=launch.url,
                               review_at=self.clock(), review_rounds=rounds,
