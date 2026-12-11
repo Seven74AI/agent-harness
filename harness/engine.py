@@ -25,6 +25,12 @@ RERUN_GRACE_SECONDS = 300   # after a CI re-run, how long an old failure may sti
 
 BLOCKED_RE = re.compile(r"blocked\s+by", re.I)
 REF_RE = re.compile(r"(?:#|/issues/)(\d+)")
+AUDIT_MD = re.compile(r"docs/design/audits/[A-Za-z0-9_./-]+\.md")
+
+
+def audit_markdown_paths(body):
+    """Audit notes named in an epic. Screenshots are not markdown, so they stay."""
+    return sorted(set(AUDIT_MD.findall(body or "")))
 
 
 def blockers(body):
@@ -190,6 +196,10 @@ class Engine:
 
     def tick(self):
         self.store.set_meta("last_tick", self.clock())
+        try:
+            self.advance_audit_prs()
+        except GitHubError as e:
+            print(f"audit removal: github error, will retry: {e}", flush=True)
         for run in self.store.active_runs(self.cfg.repo):
             try:
                 if run["state"] == "building":
@@ -262,9 +272,13 @@ class Engine:
             return []
         open_subs = [s for s in subs if s.get("state") == "open"]
         if not open_subs:
+            extra = self.schedule_audit_removal(epic)
             self._safe(self.gh.remove_label, n, self.cfg.label_trigger)
-            if self.epic_note(n, f"✅ All {len(subs)} stories of this epic are merged. The epic is "
-                                 "left open: check it against its `Done when`, then close it."):
+            note = (f"✅ All {len(subs)} stories of this epic are merged. The epic is "
+                    "left open: check it against its `Done when`, then close it.")
+            if extra:
+                note += " " + extra
+            if self.epic_note(n, note):
                 self.notify(f"Epic #{n}: all {len(subs)} stories merged; ready for your closure check")
             return []
         ready, held = [], []
@@ -281,6 +295,62 @@ class Engine:
         self.epic_note(n, f"⏸️ Waiting on a person for: {', '.join(held)}. The other stories "
                           "carry on where they do not depend on these." if held else "")
         return ready
+
+    def schedule_audit_removal(self, epic):
+        """Open one pull request that deletes the audit notes this epic names. Empty if none."""
+        n = epic["number"]
+        done = f"audit_done:{self.cfg.repo}#{n}"
+        if self.store.get_meta(done):
+            return ""
+        paths = [p for p in audit_markdown_paths(epic.get("body")) if self.gh.repo_file(p) is not None]
+        if not paths:
+            self.store.set_meta(done, "none")
+            return ""
+        title = f"Remove the audit notes for epic #{n}"
+        body = ("The epic's stories are merged. These audit notes are a snapshot from before "
+                "the work, and the stories are the record. Screenshots stay.\n\n"
+                + "\n".join(f"- `{p}`" for p in paths))
+        try:
+            pr = self.gh.open_deletion_pr(
+                paths, f"harness/drop-audit-{n}", self.cfg.base_branch, title, body)
+        except GitHubError as e:
+            self.log(n, f"could not open the audit-removal pull request: {e}")
+            return ""
+        pending = [ln for ln in (self.store.get_meta("audit_prs") or "").splitlines() if ln]
+        pending.append(f"{self.cfg.repo} {n} {pr}")
+        self.store.set_meta("audit_prs", "\n".join(pending))
+        self.store.set_meta(done, str(pr))
+        self.log(n, f"pull request #{pr} removes the audit notes")
+        return f"Pull request #{pr} removes the audit notes."
+
+    def advance_audit_prs(self):
+        """Merge an audit-removal pull request once its checks pass."""
+        kept = []
+        for line in (self.store.get_meta("audit_prs") or "").splitlines():
+            try:
+                repo, epic_s, pr_s = line.split()
+                epic, pr = int(epic_s), int(pr_s)
+            except ValueError:
+                continue
+            if repo != self.cfg.repo:
+                kept.append(line)
+                continue
+            info = self.gh.pr(pr)
+            if info.get("merged") or info.get("state") == "closed":
+                continue
+            sha = (info.get("head") or {}).get("sha") or ""
+            state = self.gh.check_details(sha)[0] if sha else "none"
+            if state != "passed":
+                kept.append(line)
+                continue
+            if self.approver:
+                self.approver.approve(
+                    self.cfg.repo, pr, sha,
+                    "Approved by the agent harness: this only removes audit notes after "
+                    "the epic's stories merged.")
+            self.gh.merge(pr, sha, self.cfg.merge_method)
+            self.log(epic, f"PR #{pr} merged; the audit notes are gone")
+        self.store.set_meta("audit_prs", "\n".join(kept))
 
     def epic_note(self, n, text):
         """Comment on the epic when its situation changes; True if it did."""

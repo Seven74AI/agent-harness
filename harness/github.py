@@ -178,6 +178,21 @@ class GitHub:
                     return verdict.lower(), post.get("body") or ""
         return None, ""
 
+    def open_deletion_pr(self, paths, branch, base, title, body):
+        """Branch off `base`, delete `paths`, and open a pull request. Returns its number."""
+        sha = self._api("GET", f"git/ref/heads/{base}")["object"]["sha"]
+        try:
+            self._api("POST", "git/refs", {"ref": f"refs/heads/{branch}", "sha": sha})
+        except GitHubError as e:
+            if "422" not in str(e) and "already exists" not in str(e):
+                raise
+        for path in paths:
+            current = self._api("GET", f"contents/{path}?ref={branch}")
+            self._api("DELETE", f"contents/{path}",
+                      {"message": title, "sha": current["sha"], "branch": branch})
+        return self._api("POST", "pulls",
+                         {"title": title, "head": branch, "base": base, "body": body})["number"]
+
     def merge(self, pr, sha, method):
         self._api("PUT", f"pulls/{pr}/merge", {"sha": sha, "merge_method": method})
 
