@@ -62,8 +62,11 @@ class GitHub:
         items = self._paged(f"issues?state=open&labels={label}&sort=created&direction=asc")
         return [i for i in items if "pull_request" not in i]
 
+    def issue(self, n):
+        return self._api("GET", f"issues/{n}") or {}
+
     def issue_is_open(self, n):
-        return (self._api("GET", f"issues/{n}") or {}).get("state") == "open"
+        return self.issue(n).get("state") == "open"
 
     def _optional(self, path, paged=False):
         """A read that answers None where the repo or server has no such resource."""

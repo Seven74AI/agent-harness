@@ -287,6 +287,13 @@ class Engine:
             if self.epic_note(n, note):
                 self.notify(f"Epic #{n}: all {len(subs)} stories merged; a retrospective is running")
             return []
+        waiting = self.chain_waiting(epic)
+        if waiting:
+            listed = ", ".join(f"#{b}" for b in waiting)
+            self.epic_note(
+                n, f"⏸️ Waiting on {listed}. This epic's stories start once those issues "
+                   "have finished building.")
+            return []
         ready, held = [], []
         for story in open_subs:
             labels = label_names(story)
@@ -301,6 +308,33 @@ class Engine:
         self.epic_note(n, f"⏸️ Waiting on a person for: {', '.join(held)}. The other stories "
                           "carry on where they do not depend on these." if held else "")
         return ready
+
+    def chain_waiting(self, epic):
+        """Open issues this epic is blocked by that have not finished building.
+
+        A blocking epic counts as finished once every story of it is closed. The
+        epic issue itself stays open for a person to close, and that does not
+        hold the next epic.
+        """
+        waiting = []
+        for b in sorted(blockers(epic.get("body")) | set(self.gh.open_blockers(epic["number"]))):
+            if b == epic["number"]:
+                continue
+            issue = self.gh.issue(b)
+            if issue.get("state") != "open":
+                continue
+            if self._still_building(issue):
+                waiting.append(b)
+        return waiting
+
+    def _still_building(self, issue):
+        if self.cfg.label_epic not in label_names(issue):
+            return True
+        n = issue["number"]
+        stories = [s for s in self.gh.sub_issues(n) if self.cfg.label_epic not in label_names(s)]
+        if not stories:
+            return True
+        return any(s.get("state") == "open" for s in stories)
 
     def schedule_audit_removal(self, epic):
         """Open one pull request that deletes the audit notes this epic names. Empty if none."""
