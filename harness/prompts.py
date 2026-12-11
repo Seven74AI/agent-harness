@@ -13,6 +13,8 @@ def _bmad_rules(cfg):
   your checkout and matter to the change.
 - Do not change the labels or the open/closed state of the issue or of its epic, and do not
   edit their text: the harness tracks their status.
+- Do not add or edit a markdown file under docs/design/audits/. An audit is a snapshot.
+  The epic and the story are the record. Screenshots in that folder may stay.
 """
 
 

@@ -20,6 +20,7 @@ class FakeGitHub:
         self.reruns = []
         self.subs = {}        # epic -> [story numbers], in the epic's order
         self.blocks = {}      # n -> [numbers it is blocked by], GitHub's relation
+        self.deletion_prs = []
 
     def add_issue(self, n, body="Do the thing.", labels=("ready-for-agent",)):
         self.issues[n] = {"number": n, "title": f"Issue {n}", "body": body,
@@ -92,11 +93,21 @@ class FakeGitHub:
                     return verdict, body
         return None, ""
 
+    def open_deletion_pr(self, paths, branch, base, title, body):
+        n = 800 + len(self.deletion_prs) + 1
+        self.deletion_prs.append(
+            {"number": n, "paths": list(paths), "branch": branch, "base": base, "title": title, "body": body})
+        self.open_pr(n, issue=0, sha=f"audit{n}", checks="pending")
+        self.prs[n]["paths"] = list(paths)
+        return n
+
     def merge(self, pr, sha, method):
         if self.merge_error:
             raise GitHubError(self.merge_error)
         assert self.prs[pr]["sha"] == sha
         self.prs[pr].update(merged=True, state="closed")
+        for path in self.prs[pr].get("paths") or []:
+            self.files.pop(path, None)
 
 
 class FakeProvider:
@@ -719,6 +730,26 @@ def test_epic_builds_its_stories_in_dependency_order(tmp_path):
     assert any("Epic #1" in n for n in h.notes)
     h.tick()
     assert len([c for c in h.gh.comments if c[0] == 1]) == 1   # said once
+
+
+def test_finished_epic_removes_named_audit_notes_and_keeps_screenshots(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    path = "docs/design/audits/2026-12-05-track-detail.md"
+    shot = "docs/design/audits/2026-12-05-track-detail/desk-full.png"
+    h.gh.issues[1]["body"] += f"\n- audit — {path}\n"
+    h.gh.files[path] = "open questions"
+    h.gh.files[shot] = "png"
+    h.tick()
+    merge_story(h, 2, 10)
+    h.tick()
+    assert h.gh.deletion_prs[0]["paths"] == [path]
+    assert path in h.gh.files and shot in h.gh.files
+    pr = h.gh.deletion_prs[0]["number"]
+    assert any(f"Pull request #{pr} removes the audit notes" in c[1] for c in h.gh.comments if c[0] == 1)
+    h.gh.prs[pr]["checks"] = "passed"
+    h.tick()
+    assert h.gh.prs[pr]["merged"]
+    assert path not in h.gh.files and shot in h.gh.files
 
 
 def test_epic_leaves_hitl_and_parked_stories_to_a_person(tmp_path):
