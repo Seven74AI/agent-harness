@@ -105,6 +105,9 @@ td.right, th.right { text-align: right; }
   <h2>Running now</h2>
   <section id="active"></section>
 
+  <h2>Queue</h2>
+  <section class="panel" id="queue"></section>
+
   <h2>Recent results</h2>
   <section class="panel" id="recent"></section>
 
@@ -188,6 +191,22 @@ function activeCard(r) {
       link(r.review_url, `Review ${r.review_rounds} by ${r.review_provider} ↗`)));
 }
 
+function queueIssue(item) {
+  return el("span", {},
+    link(item.issue_url, `${item.repo}#${item.issue}`),
+    item.title ? " " + item.title : "",
+    item.kind === "story" && item.epic && el("div", {class: "muted"}, "story of ",
+      link(item.epic_url, `#${item.epic}`), item.epic_title ? " " + item.epic_title : ""));
+}
+
+function queueWait(item) {
+  if (item.waiting_on_person.length) {
+    return el("span", {}, "A person · ", item.waiting_on_person.map((p, i) =>
+      [i ? ", " : "", link(p.url, `#${p.issue}`), ` (${p.label})`]));
+  }
+  return el("span", {}, item.waiting_on.map((w, i) => [i ? ", " : "", link(w.url, `#${w.issue}`)]));
+}
+
 function table(target, headers, rows, emptyText) {
   if (!rows.length) return target.replaceChildren(el("div", {class: "empty"}, emptyText));
   target.replaceChildren(el("table", {},
@@ -252,6 +271,10 @@ function render(d) {
 
   $("active").replaceChildren(...(d.active.length ? d.active.map(activeCard)
     : [el("div", {class: "panel empty"}, "Nothing is running. Label an issue ready-for-agent to start a build.")]));
+
+  table($("queue"), [["Issue", false, true], ["Waiting on"]],
+    (d.queue || []).map(item => [queueIssue(item), queueWait(item)]),
+    "Nothing is queued.");
 
   table($("recent"), [["Issue"], ["Result"], ["Built by"], ["Took", true], ["When", true], ["Detail", false, true]],
     d.recent.map(r => [

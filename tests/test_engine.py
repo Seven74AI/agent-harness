@@ -1,3 +1,4 @@
+import json
 import random
 
 import pytest
@@ -866,11 +867,33 @@ def test_a_later_epic_waits_until_the_earlier_epics_stories_are_closed(tmp_path)
         "⏸️ Waiting on #1. This epic's stories start once those issues have finished building."]
     h.tick()
     assert [c[1] for c in h.gh.comments if c[0] == 5] == waiting
+    assert h.store.get_meta("epic_title:o/r#5") == "Issue 5"
+    assert h.store.get_meta("epic_title:o/r#7") == "Issue 7"
 
     merge_story(h, 2, 20)
     assert h.gh.issues[1]["open"]
     assert "ready-for-agent" not in h.gh.issues[1]["labels"]
     assert h.state(6) == "building" and h.state(8) == "building"
+
+
+def test_a_blocked_story_is_recorded_until_it_can_start(tmp_path):
+    """The dashboard can show a story waiting on another open story. Starting it
+    still waits for that story to close."""
+    h = bmad_epic(tmp_path)
+    h.gh.blocks[3] = [2]
+    h.tick()
+    assert h.state(2) == "building" and h.last(3) is None
+    assert h.store.get_meta("epic_title:o/r#1") == "Issue 1"
+    assert json.loads(h.store.get_meta("story_waits:o/r")) == [{
+        "issue": 3, "title": "Issue 3", "epic": 1, "epic_title": "Issue 1", "waiting_on": [2],
+    }]
+    h.tick()   # still blocked by the open story, so it is not started
+    assert h.last(3) is None
+    assert json.loads(h.store.get_meta("story_waits:o/r"))[0]["issue"] == 3
+
+    merge_story(h, 2, 10)
+    assert h.state(3) == "building"
+    assert json.loads(h.store.get_meta("story_waits:o/r")) == []
 
 
 def test_an_open_story_on_the_blocking_epic_holds_the_next_one(tmp_path):

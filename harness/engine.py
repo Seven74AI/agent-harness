@@ -7,6 +7,7 @@ Run lifecycle:  building -> pr_open -> merged
 `failed` re-arms the trigger label for another attempt; `needs_human` parks the issue.
 """
 
+import json
 import random
 import re
 import secrets
@@ -226,8 +227,11 @@ class Engine:
         if issues:
             self.load_repo_settings()
         seen = set()
+        waits = []
+        scanned_all = True
         for issue, epic in self.candidates(issues):
             if capacity <= 0:
+                scanned_all = False   # later stories were not visited; keep the recorded waits
                 break
             n = issue["number"]
             if n in seen:
@@ -240,6 +244,9 @@ class Engine:
                     and self.cfg.label_trigger not in label_names(issue)):
                 continue  # merged but still open (closing it failed): do not build it again
             if self.blocked(issue):
+                row = self._story_wait(issue, epic)
+                if row:
+                    waits.append(row)
                 continue
             if self.cfg.bmad and epic is None:
                 parent = self.gh.parent(n)
@@ -247,6 +254,8 @@ class Engine:
                     epic = parent
             if self.start(issue, last, epic):
                 capacity -= 1
+        if scanned_all:
+            self.store.set_meta(f"story_waits:{self.cfg.repo}", json.dumps(waits, ensure_ascii=False))
 
     def blocked(self, issue):
         """Open prerequisites: `Blocked by #N` lines in the body, or GitHub's own relation."""
@@ -254,6 +263,28 @@ class Engine:
         if any(self.gh.issue_is_open(b) for b in blockers(issue.get("body")) if b != n):
             return True
         return bool(self.gh.open_blockers(n))
+
+    def open_blocker_numbers(self, issue):
+        """Open issues this one is blocked by. `blocked` still decides whether it starts."""
+        n = issue["number"]
+        nums = {b for b in blockers(issue.get("body")) if b != n and self.gh.issue_is_open(b)}
+        nums.update(b for b in self.gh.open_blockers(n) if b != n)
+        return sorted(nums)
+
+    def _story_wait(self, issue, epic):
+        """A row for the dashboard, or None when the blocker list is empty."""
+        waiting = self.open_blocker_numbers(issue)
+        if not waiting:
+            return None
+        row = {
+            "issue": issue["number"],
+            "title": issue.get("title") or "",
+            "waiting_on": waiting,
+        }
+        if epic is not None:
+            row["epic"] = epic["number"]
+            row["epic_title"] = epic.get("title") or ""
+        return row
 
     # ---- BMad epics ----------------------------------------------------------
 
@@ -273,7 +304,7 @@ class Engine:
         subs = self.gh.sub_issues(n)
         if not subs:
             self.epic_note(n, "⚠️ This epic has no sub-issues, so there is nothing to build. "
-                              "Publish its stories as sub-issues.")
+                              "Publish its stories as sub-issues.", epic.get("title") or "")
             return []
         open_subs = [s for s in subs if s.get("state") == "open"]
         if not open_subs:
@@ -284,7 +315,7 @@ class Engine:
                     "is running. When it is posted, this epic is marked for you to close.")
             if extra:
                 note += " " + extra
-            if self.epic_note(n, note):
+            if self.epic_note(n, note, epic.get("title") or ""):
                 self.notify(f"Epic #{n}: all {len(subs)} stories merged; a retrospective is running")
             return []
         waiting = self.chain_waiting(epic)
@@ -292,7 +323,7 @@ class Engine:
             listed = ", ".join(f"#{b}" for b in waiting)
             self.epic_note(
                 n, f"⏸️ Waiting on {listed}. This epic's stories start once those issues "
-                   "have finished building.")
+                   "have finished building.", epic.get("title") or "")
             return []
         ready, held = [], []
         for story in open_subs:
@@ -306,7 +337,8 @@ class Engine:
             else:
                 ready.append(story)
         self.epic_note(n, f"⏸️ Waiting on a person for: {', '.join(held)}. The other stories "
-                          "carry on where they do not depend on these." if held else "")
+                          "carry on where they do not depend on these." if held else "",
+                       epic.get("title") or "")
         return ready
 
     def chain_waiting(self, epic):
@@ -459,8 +491,15 @@ class Engine:
         self.log(n, text)
         self.notify(f"Epic #{n} needs a human: the retrospective did not finish")
 
-    def epic_note(self, n, text):
-        """Comment on the epic when its situation changes; True if it did."""
+    def epic_note(self, n, text, title=""):
+        """Comment on the epic when its situation changes; True if it did.
+
+        The title is saved for the dashboard. An unchanged wait does not post again.
+        """
+        if title:
+            title_key = f"epic_title:{self.cfg.repo}#{n}"
+            if self.store.get_meta(title_key) != title:
+                self.store.set_meta(title_key, title)
         key = f"epic_note:{self.cfg.repo}#{n}"
         if self.store.get_meta(key) == text:
             return False

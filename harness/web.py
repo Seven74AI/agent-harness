@@ -1,8 +1,9 @@
 """Read-only web dashboard: `python -m harness -c harness.toml web`.
 
 Serves the dashboard and its JSON from the dispatcher's SQLite state, plus a page per
-local run that shows the agent's log. Its one action is lifting a provider pause
-(POST /api/resume), the same as `harness resume`. It never talks to GitHub or the
+local run that shows the agent's log. The queue is the dispatcher's current epic notes
+and the stories it skipped because they are blocked. Its one action is lifting a provider
+pause (POST /api/resume), the same as `harness resume`. It never talks to GitHub or the
 providers, and cannot start, stop or change a build.
 """
 
@@ -21,6 +22,80 @@ DAY = 86400
 LOG_NAME = re.compile(r"run-\d+\.log")
 LOG_TAIL = 512 * 1024       # bytes of a log shown at most (its end)
 ITEM_MAX = 4000             # characters of one message or tool result shown at most
+
+
+_PERSON_WAIT = re.compile(r"#(\d+) \(`([^`]*)`\)")
+_WAITING_ON = re.compile(r"Waiting on ([^.]+)\.")
+
+
+def _issue_url(repo, number):
+    return f"https://github.com/{repo}/issues/{number}"
+
+
+def _story_queue_item(repo, row):
+    if not isinstance(row, dict) or not isinstance(row.get("issue"), int):
+        return None
+    waiting_on = row.get("waiting_on")
+    if (not isinstance(waiting_on, list) or not waiting_on
+            or not all(isinstance(n, int) for n in waiting_on)):
+        return None
+    epic = row.get("epic") if isinstance(row.get("epic"), int) else None
+    return {
+        "kind": "story", "repo": repo, "issue": row["issue"],
+        "title": row.get("title") if isinstance(row.get("title"), str) else "",
+        "issue_url": _issue_url(repo, row["issue"]),
+        "epic": epic,
+        "epic_title": row.get("epic_title") if isinstance(row.get("epic_title"), str) else "",
+        "epic_url": _issue_url(repo, epic) if epic else "",
+        "waiting_on": [{"issue": n, "url": _issue_url(repo, n)} for n in waiting_on],
+        "waiting_on_person": [],
+    }
+
+
+def queue(meta):
+    """Epics and stories the dispatcher is holding, from the notes it already stored.
+
+    Finished-epic notes and an empty note are not a queue. A story row is one the
+    dispatcher skipped because an open issue still blocks it.
+    """
+    items = []
+    for key, text in meta.items():
+        if key.startswith("epic_note:") and text:
+            repo, sep, num = key[len("epic_note:"):].rpartition("#")
+            if not sep or not num.isdecimal():
+                continue
+            issue = int(num)
+            person = [{"issue": int(n), "label": label, "url": _issue_url(repo, int(n))}
+                      for n, label in _PERSON_WAIT.findall(text)]
+            waiting = []
+            if not person:
+                found = _WAITING_ON.search(text)
+                if found and not found.group(1).startswith("a person"):
+                    waiting = [{"issue": int(n), "url": _issue_url(repo, int(n))}
+                               for n in re.findall(r"#(\d+)", found.group(1))]
+            if not person and not waiting:
+                continue
+            items.append({
+                "kind": "epic", "repo": repo, "issue": issue,
+                "title": meta.get(f"epic_title:{repo}#{issue}", ""),
+                "issue_url": _issue_url(repo, issue),
+                "epic": None, "epic_title": "", "epic_url": "",
+                "waiting_on": waiting, "waiting_on_person": person,
+            })
+        elif key.startswith("story_waits:"):
+            repo = key[len("story_waits:"):]
+            try:
+                rows = json.loads(text)
+            except ValueError:
+                continue
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                item = _story_queue_item(repo, row)
+                if item:
+                    items.append(item)
+    items.sort(key=lambda item: (item["repo"], item["issue"], item["kind"] != "epic"))
+    return items
 
 
 def stage(run):
@@ -202,6 +277,7 @@ def snapshot(db_path, cfgs, now=None):
         "week": {"merged": week.get("merged", 0), "needs_human": week.get("needs_human", 0),
                  "failed": week.get("failed", 0)},
         "active": [_run(r, now) for r in active],
+        "queue": queue(meta),
         "recent": [_run(r, now) for r in recent],
         "providers": [{**dict(p), "avg_merge_s": int(p["avg_merge_s"] or 0)} for p in providers],
         "events": [{"ago_s": int(now - e["ts"]), "repo": e["repo"], "issue": e["issue"],
