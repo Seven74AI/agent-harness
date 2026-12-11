@@ -308,6 +308,32 @@ def test_changes_requested_then_fixed(h):
     assert h.gh.prs[10]["merged"]
 
 
+def test_bmad_build_prompt_asks_for_deferred_leftovers():
+    from harness.config import Config
+    from harness.prompts import build
+    on = build(Config(state_dir="/tmp", repo="o/r", bmad=True), 1, "T", "body")
+    off = build(Config(state_dir="/tmp", repo="o/r", bmad=False), 1, "T", "body")
+    assert "## Deferred" in on and "None." in on
+    assert "## Deferred" not in off
+
+
+def test_a_timed_out_review_does_not_use_up_a_round(tmp_path):
+    h = Harness(tmp_path, max_review_rounds=2)
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1)
+    h.tick(); h.tick()
+    assert h.last(1)["review_rounds"] == 1
+    h.tick(minutes=61)
+    assert h.state(1) == "pr_open" and h.last(1)["review_rounds"] == 1
+    assert len(h.cursor.launches) == 2
+    h.approve(10, "request_changes")
+    h.tick()
+    h.gh.prs[10]["sha"] = "bbb2222"
+    h.tick()
+    assert h.state(1) == "pr_open" and h.last(1)["review_rounds"] == 2
+
+
 def test_review_rounds_are_capped(tmp_path):
     h = Harness(tmp_path, max_review_rounds=1)
     h.gh.add_issue(1)

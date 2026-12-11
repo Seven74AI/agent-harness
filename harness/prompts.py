@@ -15,6 +15,10 @@ def _bmad_rules(cfg):
   edit their text: the harness tracks their status.
 - Do not add or edit a markdown file under docs/design/audits/. An audit is a snapshot.
   The epic and the story are the record. Screenshots in that folder may stay.
+- Your plan file under `_bmad-output/` is not committed and is lost when this session ends.
+  End the pull request description with a `## Deferred` section. Copy each item of the plan's
+  `deferred` list (summary, location, severity) and each task you left unticked, or write
+  `None.` when there are none. Keep the section current if that list changes later.
 """
 
 
