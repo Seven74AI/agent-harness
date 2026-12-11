@@ -20,6 +20,7 @@ class FakeGitHub:
         self.reruns = []
         self.subs = {}        # epic -> [story numbers], in the epic's order
         self.blocks = {}      # n -> [numbers it is blocked by], GitHub's relation
+        self.deletion_prs = []
 
     def add_issue(self, n, body="Do the thing.", labels=("ready-for-agent",)):
         self.issues[n] = {"number": n, "title": f"Issue {n}", "body": body,
@@ -62,6 +63,9 @@ class FakeGitHub:
     def comment(self, n, body):
         self.comments.append((n, body))
 
+    def issue_comments(self, n):
+        return [body for num, body in self.comments if num == n]
+
     def close_issue(self, n):
         self.issues[n]["open"] = False
 
@@ -92,11 +96,21 @@ class FakeGitHub:
                     return verdict, body
         return None, ""
 
+    def open_deletion_pr(self, paths, branch, base, title, body):
+        n = 800 + len(self.deletion_prs) + 1
+        self.deletion_prs.append(
+            {"number": n, "paths": list(paths), "branch": branch, "base": base, "title": title, "body": body})
+        self.open_pr(n, issue=0, sha=f"audit{n}", checks="pending")
+        self.prs[n]["paths"] = list(paths)
+        return n
+
     def merge(self, pr, sha, method):
         if self.merge_error:
             raise GitHubError(self.merge_error)
         assert self.prs[pr]["sha"] == sha
         self.prs[pr].update(merged=True, state="closed")
+        for path in self.prs[pr].get("paths") or []:
+            self.files.pop(path, None)
 
 
 class FakeProvider:
@@ -295,6 +309,32 @@ def test_changes_requested_then_fixed(h):
     h.approve(10)
     h.tick()
     assert h.gh.prs[10]["merged"]
+
+
+def test_bmad_build_prompt_asks_for_deferred_leftovers():
+    from harness.config import Config
+    from harness.prompts import build
+    on = build(Config(state_dir="/tmp", repo="o/r", bmad=True), 1, "T", "body")
+    off = build(Config(state_dir="/tmp", repo="o/r", bmad=False), 1, "T", "body")
+    assert "## Deferred" in on and "None." in on
+    assert "## Deferred" not in off
+
+
+def test_a_timed_out_review_does_not_use_up_a_round(tmp_path):
+    h = Harness(tmp_path, max_review_rounds=2)
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, issue=1)
+    h.tick(); h.tick()
+    assert h.last(1)["review_rounds"] == 1
+    h.tick(minutes=61)
+    assert h.state(1) == "pr_open" and h.last(1)["review_rounds"] == 1
+    assert len(h.cursor.launches) == 2
+    h.approve(10, "request_changes")
+    h.tick()
+    h.gh.prs[10]["sha"] = "bbb2222"
+    h.tick()
+    assert h.state(1) == "pr_open" and h.last(1)["review_rounds"] == 2
 
 
 def test_review_rounds_are_capped(tmp_path):
@@ -719,6 +759,66 @@ def test_epic_builds_its_stories_in_dependency_order(tmp_path):
     assert any("Epic #1" in n for n in h.notes)
     h.tick()
     assert len([c for c in h.gh.comments if c[0] == 1]) == 1   # said once
+
+
+def test_finished_epic_removes_named_audit_notes_and_keeps_screenshots(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    path = "docs/design/audits/2026-12-05-track-detail.md"
+    shot = "docs/design/audits/2026-12-05-track-detail/desk-full.png"
+    h.gh.issues[1]["body"] += f"\n- audit — {path}\n"
+    h.gh.files[path] = "open questions"
+    h.gh.files[shot] = "png"
+    h.tick()
+    merge_story(h, 2, 10)
+    h.tick()
+    assert h.gh.deletion_prs[0]["paths"] == [path]
+    assert path in h.gh.files and shot in h.gh.files
+    pr = h.gh.deletion_prs[0]["number"]
+    assert any(f"Pull request #{pr} removes the audit notes" in c[1] for c in h.gh.comments if c[0] == 1)
+    h.gh.prs[pr]["checks"] = "passed"
+    h.tick()
+    assert h.gh.prs[pr]["merged"]
+    assert path not in h.gh.files and shot in h.gh.files
+
+
+def test_finished_epic_runs_a_retrospective_then_asks_a_person(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.tick()
+    merge_story(h, 2, 10)
+    h.tick()
+    retro = [text for text, _pr in h.claude.launches if "## Retrospective" in text]
+    assert retro and "Do not close" in retro[0]
+    assert "needs-human" not in h.gh.issues[1]["labels"]
+    assert h.gh.issues[1]["open"]
+    h.gh.comments.append((1, "## Retrospective\n\nverdict: accepted-with-leftovers\nepic: 1\n"))
+    h.tick()
+    assert "needs-human" in h.gh.issues[1]["labels"]
+    assert any("accepted-with-leftovers" in note for note in h.notes)
+    h.tick()
+    assert sum(1 for n, _ in h.gh.comments if n == 1 and "did not finish" in _) == 0
+
+
+def test_a_retrospective_that_never_posts_is_handed_to_a_person(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,), build_timeout_minutes=30)
+    h.tick()
+    merge_story(h, 2, 10)
+    h.tick()
+    assert "needs-human" not in h.gh.issues[1]["labels"]
+    h.tick(minutes=31)
+    assert "needs-human" in h.gh.issues[1]["labels"]
+    assert any("did not finish" in body for n, body in h.gh.comments if n == 1)
+
+
+def test_a_retrospective_that_cannot_start_is_handed_to_a_person(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.tick()
+    h.gh.open_pr(10, issue=2)
+    h.tick()
+    h.claude.error = "HTTP 503"
+    h.tick()
+    assert "needs-human" in h.gh.issues[1]["labels"]
+    assert any("did not finish" in body for n, body in h.gh.comments if n == 1)
+    assert h.gh.issues[1]["open"]
 
 
 def test_epic_leaves_hitl_and_parked_stories_to_a_person(tmp_path):
