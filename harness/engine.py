@@ -25,6 +25,7 @@ RERUN_GRACE_SECONDS = 300   # after a CI re-run, how long an old failure may sti
 
 BLOCKED_RE = re.compile(r"blocked\s+by", re.I)
 REF_RE = re.compile(r"(?:#|/issues/)(\d+)")
+VERDICT_RE = re.compile(r"^verdict:\s*(\S+)", re.M)
 
 
 def blockers(body):
@@ -190,6 +191,10 @@ class Engine:
 
     def tick(self):
         self.store.set_meta("last_tick", self.clock())
+        try:
+            self.advance_retrospectives()
+        except GitHubError as e:
+            print(f"retrospective: github error, will retry: {e}", flush=True)
         for run in self.store.active_runs(self.cfg.repo):
             try:
                 if run["state"] == "building":
@@ -262,10 +267,12 @@ class Engine:
             return []
         open_subs = [s for s in subs if s.get("state") == "open"]
         if not open_subs:
+            self.schedule_retrospective(epic)
             self._safe(self.gh.remove_label, n, self.cfg.label_trigger)
-            if self.epic_note(n, f"✅ All {len(subs)} stories of this epic are merged. The epic is "
-                                 "left open: check it against its `Done when`, then close it."):
-                self.notify(f"Epic #{n}: all {len(subs)} stories merged; ready for your closure check")
+            note = (f"✅ All {len(subs)} stories of this epic are merged. A retrospective "
+                    "is running. When it is posted, this epic is marked for you to close.")
+            if self.epic_note(n, note):
+                self.notify(f"Epic #{n}: all {len(subs)} stories merged; a retrospective is running")
             return []
         ready, held = [], []
         for story in open_subs:
@@ -281,6 +288,73 @@ class Engine:
         self.epic_note(n, f"⏸️ Waiting on a person for: {', '.join(held)}. The other stories "
                           "carry on where they do not depend on these." if held else "")
         return ready
+
+    def schedule_retrospective(self, epic):
+        """Start one retrospective. A failed start is handed to a person immediately."""
+        n = epic["number"]
+        key = f"retro:{self.cfg.repo}#{n}"
+        if self.store.get_meta(key):
+            return
+        names = [name for name in self.route([]) if name in self.providers and not self.paused(name)]
+        prompt = prompts.retrospective(self.cfg, n, epic.get("title") or "", epic.get("body") or "")
+        if not names:
+            self._retro_unfinished(n, "no provider could start it")
+            return
+        try:
+            launch = self.providers[names[0]].launch(prompt)
+        except LaunchError as e:
+            self._retro_unfinished(n, str(e)[:200])
+            return
+        started = int(self.clock())
+        self.store.set_meta(key, f"pending {started}")
+        pending = [ln for ln in (self.store.get_meta("retros") or "").splitlines() if ln]
+        pending.append(f"{self.cfg.repo} {n} {started}")
+        self.store.set_meta("retros", "\n".join(pending))
+        self.log(n, f"retrospective started with {names[0]} {launch.url}")
+
+    def advance_retrospectives(self):
+        """When the retrospective comment appears, mark the epic for a person.
+        If it never appears, say so and mark the epic anyway."""
+        kept = []
+        for line in (self.store.get_meta("retros") or "").splitlines():
+            try:
+                repo, epic_s, started_s = line.split()
+                n, started = int(epic_s), int(started_s)
+            except ValueError:
+                continue
+            if repo != self.cfg.repo:
+                kept.append(line)
+                continue
+            comments = self.gh.issue_comments(n)
+            posted = next((body for body in comments
+                           if body.lstrip().startswith("## Retrospective")), "")
+            if posted:
+                self._retro_posted(n, posted)
+                continue
+            if self.clock() - started > self.cfg.build_timeout_minutes * 60:
+                self._retro_unfinished(n, f"nothing posted after {self.cfg.build_timeout_minutes} min")
+                continue
+            kept.append(line)
+        self.store.set_meta("retros", "\n".join(kept))
+
+    def _retro_posted(self, n, body):
+        verdict = "posted"
+        found = VERDICT_RE.search(body)
+        if found:
+            verdict = found.group(1)
+        self.store.set_meta(f"retro:{self.cfg.repo}#{n}", "done")
+        self._safe(self.gh.add_label, n, self.cfg.label_needs_human)
+        self.log(n, f"retrospective posted ({verdict})")
+        self.notify(f"Epic #{n} retrospective: {verdict}. It is marked for you to close.")
+
+    def _retro_unfinished(self, n, reason):
+        self.store.set_meta(f"retro:{self.cfg.repo}#{n}", "failed")
+        text = (f"⚠️ The retrospective for this epic did not finish ({reason}). "
+                "It is marked for you to judge.")
+        self._safe(self.gh.comment, n, text)
+        self._safe(self.gh.add_label, n, self.cfg.label_needs_human)
+        self.log(n, text)
+        self.notify(f"Epic #{n} needs a human: the retrospective did not finish")
 
     def epic_note(self, n, text):
         """Comment on the epic when its situation changes; True if it did."""
