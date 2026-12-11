@@ -128,7 +128,7 @@ function el(tag, attrs, ...children) {
     if (v === null || v === undefined || v === false) continue;
     if (k === "class") node.className = v; else node.setAttribute(k, v);
   }
-  for (const c of children.flat()) {
+  for (const c of children.flat(Infinity)) {
     if (c === null || c === undefined || c === false) continue;
     node.append(c instanceof Node ? c : document.createTextNode(String(c)));
   }
@@ -200,11 +200,20 @@ function queueIssue(item) {
 }
 
 function queueWait(item) {
+  const parts = [];
   if (item.waiting_on_person.length) {
-    return el("span", {}, "A person · ", item.waiting_on_person.map((p, i) =>
-      [i ? ", " : "", link(p.url, `#${p.issue}`), ` (${p.label})`]));
+    parts.push("A person · ");
+    item.waiting_on_person.forEach((p, i) => {
+      if (i) parts.push(", ");
+      parts.push(link(p.url, `#${p.issue}`), ` (${p.label})`);
+    });
+  } else {
+    item.waiting_on.forEach((w, i) => {
+      if (i) parts.push(", ");
+      parts.push(link(w.url, `#${w.issue}`));
+    });
   }
-  return el("span", {}, item.waiting_on.map((w, i) => [i ? ", " : "", link(w.url, `#${w.issue}`)]));
+  return el("span", {}, ...parts);
 }
 
 function table(target, headers, rows, emptyText) {
