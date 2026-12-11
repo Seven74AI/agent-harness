@@ -63,6 +63,9 @@ class FakeGitHub:
     def comment(self, n, body):
         self.comments.append((n, body))
 
+    def issue_comments(self, n):
+        return [body for num, body in self.comments if num == n]
+
     def close_issue(self, n):
         self.issues[n]["open"] = False
 
@@ -776,6 +779,46 @@ def test_finished_epic_removes_named_audit_notes_and_keeps_screenshots(tmp_path)
     h.tick()
     assert h.gh.prs[pr]["merged"]
     assert path not in h.gh.files and shot in h.gh.files
+
+
+def test_finished_epic_runs_a_retrospective_then_asks_a_person(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.tick()
+    merge_story(h, 2, 10)
+    h.tick()
+    retro = [text for text, _pr in h.claude.launches if "## Retrospective" in text]
+    assert retro and "Do not close" in retro[0]
+    assert "needs-human" not in h.gh.issues[1]["labels"]
+    assert h.gh.issues[1]["open"]
+    h.gh.comments.append((1, "## Retrospective\n\nverdict: accepted-with-leftovers\nepic: 1\n"))
+    h.tick()
+    assert "needs-human" in h.gh.issues[1]["labels"]
+    assert any("accepted-with-leftovers" in note for note in h.notes)
+    h.tick()
+    assert sum(1 for n, _ in h.gh.comments if n == 1 and "did not finish" in _) == 0
+
+
+def test_a_retrospective_that_never_posts_is_handed_to_a_person(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,), build_timeout_minutes=30)
+    h.tick()
+    merge_story(h, 2, 10)
+    h.tick()
+    assert "needs-human" not in h.gh.issues[1]["labels"]
+    h.tick(minutes=31)
+    assert "needs-human" in h.gh.issues[1]["labels"]
+    assert any("did not finish" in body for n, body in h.gh.comments if n == 1)
+
+
+def test_a_retrospective_that_cannot_start_is_handed_to_a_person(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.tick()
+    h.gh.open_pr(10, issue=2)
+    h.tick()
+    h.claude.error = "HTTP 503"
+    h.tick()
+    assert "needs-human" in h.gh.issues[1]["labels"]
+    assert any("did not finish" in body for n, body in h.gh.comments if n == 1)
+    assert h.gh.issues[1]["open"]
 
 
 def test_epic_leaves_hitl_and_parked_stories_to_a_person(tmp_path):

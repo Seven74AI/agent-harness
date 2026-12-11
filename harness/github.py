@@ -100,6 +100,9 @@ class GitHub:
     def comment(self, n, body):
         self._api("POST", f"issues/{n}/comments", {"body": body})
 
+    def issue_comments(self, n):
+        return [c.get("body") or "" for c in self._paged(f"issues/{n}/comments")]
+
     def close_issue(self, n):
         self._api("PATCH", f"issues/{n}", {"state": "closed"})
 
