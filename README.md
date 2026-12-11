@@ -130,6 +130,9 @@ repo, the harness builds straight from that:
   The build prompt carries the story and its epic's text.
 - Stories with no open prerequisite run in parallel, up to `max_concurrent`. To force
   an order, give the later story a prerequisite (`after` in BMad).
+- An epic blocked by another epic waits until every story of that epic is closed.
+  The blocking epic staying open for its retrospective does not hold the next one.
+  An open blocker that is not an epic holds it until that issue is closed.
 - Status labels follow the build: `in-progress` at launch (on the epic too, for its first
   story), `review` when the pull request opens, none when it merges and the story closes.
 - A story labelled `hitl` (a person does part of the work) or `needs-human` is left

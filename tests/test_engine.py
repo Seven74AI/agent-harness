@@ -48,6 +48,9 @@ class FakeGitHub:
     def parent(self, n):
         return next((self._view(e) for e, subs in self.subs.items() if n in subs), None)
 
+    def issue(self, n):
+        return self._view(n)
+
     def open_blockers(self, n):
         return [b for b in self.blocks.get(n, []) if self.issues[b]["open"]]
 
@@ -835,6 +838,52 @@ def test_epic_leaves_hitl_and_parked_stories_to_a_person(tmp_path):
     h.tick()
     assert h.state(3) == "building" and "needs-human" not in h.gh.issues[3]["labels"]
     assert len(h.claude.launches) == 2                     # started once, not twice
+
+
+def test_a_later_epic_waits_until_the_earlier_epics_stories_are_closed(tmp_path):
+    """Epics that edit the same files are chained on the epic, not on every story.
+    The earlier epic staying open for a person does not hold the next one."""
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.gh.add_issue(5, labels=("ready-for-agent", "epic", "backlog"))
+    h.gh.add_issue(6, labels=("story", "backlog"))
+    h.gh.subs[5] = [6]
+    h.gh.blocks[5] = [1]
+    h.gh.add_issue(7, body="Blocked by #1", labels=("ready-for-agent", "epic", "backlog"))
+    h.gh.add_issue(8, labels=("story", "backlog"))
+    h.gh.subs[7] = [8]
+    h.gh.add_issue(9, labels=("ready-for-agent", "epic", "backlog"))
+    h.gh.add_issue(10, labels=("story", "backlog"))
+    h.gh.subs[9] = [10]
+
+    h.tick()
+    assert h.state(2) == "building"
+    assert h.last(6) is None and h.last(8) is None
+    assert h.state(10) == "building"
+    waiting = [c[1] for c in h.gh.comments if c[0] == 5]
+    assert waiting == [
+        "⏸️ Waiting on #1. This epic's stories start once those issues have finished building."]
+    assert [c[1] for c in h.gh.comments if c[0] == 7] == [
+        "⏸️ Waiting on #1. This epic's stories start once those issues have finished building."]
+    h.tick()
+    assert [c[1] for c in h.gh.comments if c[0] == 5] == waiting
+
+    merge_story(h, 2, 20)
+    assert h.gh.issues[1]["open"]
+    assert "ready-for-agent" not in h.gh.issues[1]["labels"]
+    assert h.state(6) == "building" and h.state(8) == "building"
+
+
+def test_an_open_story_on_the_blocking_epic_holds_the_next_one(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2, 3))
+    h.gh.issues[3]["labels"].add("hitl")
+    h.gh.add_issue(5, labels=("ready-for-agent", "epic", "backlog"))
+    h.gh.add_issue(6, labels=("story", "backlog"))
+    h.gh.subs[5] = [6]
+    h.gh.blocks[5] = [1]
+    h.tick()
+    merge_story(h, 2, 20)
+    h.tick()
+    assert h.last(6) is None
 
 
 def test_story_triggered_alone_gets_its_epic_as_context(tmp_path):
