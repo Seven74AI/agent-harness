@@ -93,6 +93,156 @@ def test_queue_wait_links_are_not_stringified():
     assert "item.waiting_on.map" not in html
 
 
+def test_snapshot_lists_every_cost_without_counting_the_agent_twice(tmp_path):
+    now = time.time()
+    cfg, store = seeded(tmp_path, now)
+    run_id = store.db.execute("SELECT id FROM runs WHERE issue = 1").fetchone()["id"]
+    store.upsert_cost(now, provider="cursor", external_id="bc-1", part_id="", role="review",
+                      status="agent", repo="o/r", issue=1, run_id=run_id, charged_usd=99)
+    store.upsert_cost(now, provider="cursor", external_id="bc-1", part_id="run-1", role="review",
+                      status="known", basis="cursor", charged_usd=0, list_usd=0.125,
+                      input_tokens=10, output_tokens=4, repo="o/r", issue=1, run_id=run_id,
+                      url="https://cursor.com/agents/bc-1")
+    store.upsert_cost(now, provider="claude", external_id="cse_1", role="build",
+                      status="unreported", repo="o/r", issue=1, run_id=run_id, note="no price")
+    snap = web.snapshot(cfg.db_path, [cfg], now)
+    totals = snap["costs"]["totals"]
+    assert totals["sessions"] == 2 and totals["unreported"] == 1
+    assert totals["charged_usd"] == 0 and totals["list_usd"] == 0.125
+    assert [line["role"] for line in snap["costs"]["lines"]] == ["build", "review"]
+    assert snap["costs"]["lines"][1]["url"].endswith("/bc-1")
+    assert snap["costs"]["by_provider"][0]["provider"] == "claude"
+    assert snap["active"][0]["cost"]["charged_usd"] == 0
+    assert snap["active"][0]["cost"]["unreported"] == 1
+
+
+def test_snapshot_shows_the_claude_plan_bars(tmp_path):
+    now = time.time()
+    cfg, store = seeded(tmp_path, now)
+    store.set_meta("subscription_usage", json.dumps({
+        "fetched_at": now - 30,
+        "windows": [{"label": "Weekly", "percent": 39.3, "resets_at": "2026-12-12T05:00:00Z"}],
+        "breakdown": [{"name": "Claude Code", "share": 100, "of_limit": 40}],
+        "error": "",
+    }))
+    plan = web.snapshot(cfg.db_path, [cfg], now)["subscription"]
+    assert plan["windows"] == [{"label": "Weekly", "percent": 39.3, "resets_at": "2026-12-12T05:00:00Z"}]
+    assert plan["breakdown"][0]["name"] == "Claude Code"
+    assert plan["ago_s"] == 30
+    assert web.snapshot(cfg.db_path, [cfg], now)["subscription"]["windows"]
+
+
+def test_snapshot_survives_a_database_from_before_costs(tmp_path):
+    now = time.time()
+    cfg, store = seeded(tmp_path, now)
+    store.db.execute("DROP TABLE costs")
+    store.db.commit()
+    snap = web.snapshot(cfg.db_path, [cfg], now)
+    assert snap["costs"]["lines"] == [] and snap["active"]
+
+
+def test_board_puts_story_cost_on_the_epic_and_keeps_story_order(tmp_path):
+    now = time.time()
+    cfg, store = seeded(tmp_path, now)
+    store.set_meta("board:o/r", json.dumps({"epics": [
+        {"issue": 5, "title": "Karaoke", "seen_at": now, "stories": [
+            {"issue": 8, "title": "Lyrics", "state": "closed", "labels": []},
+            {"issue": 7, "title": "Waveform", "state": "open", "labels": ["in-progress"]},
+            {"issue": 9, "title": "Export", "state": "open", "labels": ["hitl"]},
+        ]},
+        {"issue": 6, "title": "Done epic", "seen_at": now, "stories": [
+            {"issue": 4, "title": "Old", "state": "closed", "labels": []},
+        ]},
+    ]}))
+    store.set_meta("epic_note:o/r#5", "⏸️ Waiting on a person for: #9 (`hitl`). The other stories carry on.")
+    store.set_meta("story_waits:o/r", json.dumps([
+        {"issue": 7, "title": "Waveform", "epic": 5, "waiting_on": [3]},
+    ]))
+    run_id = store.db.execute("SELECT id FROM runs WHERE issue = 1").fetchone()["id"]
+    store.upsert_cost(now, provider="cursor", external_id="bc-7", part_id="run-a", role="build",
+                      status="known", basis="cursor", charged_usd=0, list_usd=1.25, model="grok-4.7",
+                      repo="o/r", issue=7, run_id=run_id)
+    store.upsert_cost(now, provider="cursor", external_id="bc-7", part_id="run-b", role="review",
+                      status="known", basis="cursor", charged_usd=0, list_usd=0.25, model="grok-4.7",
+                      repo="o/r", issue=7, run_id=run_id)
+    store.upsert_cost(now, provider="claude", external_id="cse-8", role="build",
+                      status="unreported", repo="o/r", issue=8, run_id=run_id)
+    store.upsert_cost(now, provider="cursor", external_id="bc-8", part_id="run-c", role="build",
+                      status="known", basis="cursor", charged_usd=0, list_usd=2, model="grok-4.7",
+                      repo="o/r", issue=8, run_id=run_id)
+    store.upsert_cost(now, provider="claude", external_id="cse-5", role="retrospective",
+                      status="unreported", repo="o/r", issue=5, run_id=None)
+    store.upsert_cost(now, provider="cursor", external_id="bc-agent", part_id="", role="build",
+                      status="agent", charged_usd=99, repo="o/r", issue=7)
+    board = web.snapshot(cfg.db_path, [cfg], now)["board"]
+    assert [epic["issue"] for epic in board] == [5, 6]
+    epic = board[0]
+    assert [story["issue"] for story in epic["stories"]] == [8, 7, 9]
+    assert epic["done"] == 1 and epic["total"] == 3
+    assert epic["cost"]["charged_usd"] == 0
+    assert epic["cost"]["list_usd"] == 3.5
+    assert epic["cost"]["unreported"] == 2
+    assert [(p["role"], p["provider"], p["models"], p["list_usd"], p["unreported"])
+            for p in epic["cost"]["parts"]] == [
+                ("build", "claude", [], None, 1),
+                ("build", "cursor", ["grok-4.7"], 3.25, 0),
+                ("review", "cursor", ["grok-4.7"], 0.25, 0),
+                ("retrospective", "claude", [], None, 1),
+            ]
+    assert epic["stories"][0]["phase"] == "merged"
+    assert epic["stories"][1]["phase"] == "blocked"
+    assert epic["stories"][1]["cost"]["list_usd"] == 1.5
+    assert epic["stories"][2]["phase"] == "person"
+    assert epic["own"]["unreported"] == 1
+    assert board[1]["rank"] > epic["rank"]
+
+
+def test_board_falls_back_to_the_queue_before_an_epic_is_remembered(tmp_path):
+    now = time.time()
+    cfg, store = seeded(tmp_path, now)
+    store.set_meta("epic_title:o/r#5", "Karaoke editor")
+    store.set_meta(
+        "epic_note:o/r#5",
+        "⏸️ Waiting on #1. This epic's stories start once those issues have finished building.")
+    store.set_meta("story_waits:o/r", json.dumps([{
+        "issue": 7, "title": "Curators", "epic": 5, "epic_title": "Karaoke editor", "waiting_on": [1],
+    }]))
+    board = web.snapshot(cfg.db_path, [cfg], now)["board"]
+    assert board[0]["issue"] == 5 and board[0]["title"] == "Karaoke editor"
+    assert [story["issue"] for story in board[0]["stories"]] == [7]
+    assert board[0]["stories"][0]["phase"] == "blocked"
+    assert [item["issue"] for item in board[0]["waiting_on"]] == [1]
+
+
+def test_dashboard_shows_epics_as_a_board():
+    html = open(os.path.join(os.path.dirname(__file__), "..", "harness", "dashboard.html"),
+                encoding="utf-8").read()
+    assert 'id="epics"' in html
+    assert "function renderBoard(" in html and "function costView(" in html
+    assert "d.board" in html
+
+
+def test_dashboard_explains_charged_and_list_price():
+    html = open(os.path.join(os.path.dirname(__file__), "..", "harness", "dashboard.html"),
+                encoding="utf-8").read()
+    assert 'id="costs"' in html
+    assert "Charged is what the provider billed" in html
+    assert "function money(" in html
+
+
+def test_status_prints_every_cost(tmp_path, capsys):
+    from harness.cli import status
+    now = time.time()
+    cfg, store = seeded(tmp_path, now)
+    store.upsert_cost(now, provider="claude", external_id="cse_1", role="build",
+                      status="unreported", repo="o/r", issue=1)
+    store.upsert_cost(now, provider="cursor", external_id="bc-1", part_id="run-1", role="review",
+                      status="known", charged_usd=1.5, list_usd=2, repo="o/r", issue=2)
+    status([cfg], store, 0)
+    out = capsys.readouterr().out
+    assert "Costs (2):" in out and "not reported" in out and "charged $1.50" in out
+
+
 def test_stage_mapping():
     def at(state, note=""):
         return web.stage({"state": state, "note": note})

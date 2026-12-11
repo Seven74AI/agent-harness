@@ -1,11 +1,13 @@
 """Command line: `python -m harness -c harness.toml run | tick | status`."""
 
 import argparse
+import json
 import os
 import signal
 import time
 
 from . import config, providers
+from .costs import format_usd
 from .engine import Engine
 from .github import AppApprover, GitHub
 from .store import Store
@@ -48,6 +50,28 @@ def status(cfgs, store, events):
     for r in store.recent_runs(10):
         print(f"  {r['repo']}#{r['issue']:<5} {r['provider']:<7} {r['state']:<11} "
               f"{_age(now, r['updated_at']):>5} ago  {r['error'] or r['title']}")
+    visible = [r for r in store.costs() if r["status"] != "agent"]
+    charged = [r["charged_usd"] for r in visible if r["charged_usd"] is not None]
+    listed = [r["list_usd"] for r in visible if r["list_usd"] is not None]
+    unreported = sum(r["status"] == "unreported" for r in visible)
+    print(f"\nCosts ({len(visible)}): charged {format_usd(sum(charged) if charged else None)}, "
+          f"list {format_usd(sum(listed) if listed else None)}, {unreported} not reported")
+    for r in visible:
+        if r["status"] == "unreported":
+            money = "not reported"
+        else:
+            money = f"charged {format_usd(r['charged_usd'])}  list {format_usd(r['list_usd'])}"
+        issue = f"{r['repo']}#{r['issue']}" if r["issue"] else (r["repo"] or "-")
+        print(f"  {issue:<16} {r['role']:<14} {r['provider']:<7} {money}")
+    plan = store.get_meta("subscription_usage")
+    if plan:
+        try:
+            windows = json.loads(plan).get("windows") or []
+        except ValueError:
+            windows = []
+        if windows:
+            bars = ", ".join(f"{w['label']} {w['percent']}%" for w in windows if isinstance(w, dict))
+            print(f"\nClaude plan: {bars}")
     if events:
         print("\nEvents:")
         for e in store.events(events):

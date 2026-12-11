@@ -167,6 +167,7 @@ class Harness:
         self.engine = Engine(self.cfg, self.store, self.gh, self.providers, clock=lambda: self.now,
                              rng=random.Random(1), notifier=self.notes.append,
                              approver=self if approving else None)
+        self.engine.subscription_reader = None   # tests must not call the live usage endpoint
 
     def approve(self, *args, **kwargs):
         """As approver: (repo, pr, sha, body). As test helper: (pr, verdict='approve')."""
@@ -909,6 +910,101 @@ def test_an_open_story_on_the_blocking_epic_holds_the_next_one(tmp_path):
     assert h.last(6) is None
 
 
+def test_an_epic_remembers_its_stories_in_its_own_order(tmp_path):
+    h = bmad_epic(tmp_path, stories=(3, 2))
+    h.tick()
+    epic = json.loads(h.store.get_meta("board:o/r"))["epics"][0]
+    assert epic["issue"] == 1 and epic["title"] == "Issue 1"
+    assert [story["issue"] for story in epic["stories"]] == [3, 2]
+    assert epic["stories"][0]["state"] == "open"
+    assert epic["stories"][0]["title"] == "Issue 3"
+
+
+def test_a_story_triggered_alone_still_records_the_whole_epic(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2, 3))
+    h.gh.issues[1]["labels"].discard("ready-for-agent")
+    h.gh.issues[3]["labels"].add("ready-for-agent")
+    h.tick()
+    stories = json.loads(h.store.get_meta("board:o/r"))["epics"][0]["stories"]
+    assert [story["issue"] for story in stories] == [2, 3]
+
+
+def test_a_finished_epic_is_refreshed_back_onto_the_board(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.tick()
+    h.gh.issues[1]["labels"].discard("ready-for-agent")
+    h.gh.close_issue(2)
+    h.tick(minutes=11)
+    story = json.loads(h.store.get_meta("board:o/r"))["epics"][0]["stories"][0]
+    assert story["issue"] == 2 and story["state"] == "closed"
+
+
+def test_a_finished_epic_known_only_by_its_note_is_read_onto_the_board(tmp_path):
+    """Epics that finished before titles were saved still have a note. That note is enough to read them."""
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.gh.issues[1]["labels"].discard("ready-for-agent")
+    h.gh.close_issue(2)
+    h.gh.add_issue(9, labels=("epic",))
+    h.store.set_meta("epic_note:o/r#1", "✅ All 1 stories of this epic are merged.")
+    h.store.set_meta("epic_note:o/r#9", "")
+    h.tick()
+    board = json.loads(h.store.get_meta("board:o/r"))["epics"]
+    assert [epic["issue"] for epic in board] == [1]
+    assert board[0]["stories"][0]["issue"] == 2
+    assert board[0]["stories"][0]["state"] == "closed"
+
+
+def test_remembered_epics_are_refreshed_a_few_at_a_time(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.gh.issues[1]["labels"].discard("ready-for-agent")
+    for n in (4, 5, 6, 7):
+        h.gh.add_issue(n, labels=("epic",))
+    h.store.set_meta("board:o/r", json.dumps({"epics": [
+        {"issue": n, "title": f"E{n}", "stories": [], "seen_at": 0} for n in (4, 5, 6, 7)]}))
+    h.tick(minutes=11)
+    board = json.loads(h.store.get_meta("board:o/r"))["epics"]
+    refreshed = [epic["issue"] for epic in board if epic.get("seen_at")]
+    assert refreshed == [4, 5, 6]
+    assert next(epic for epic in board if epic["issue"] == 7)["seen_at"] == 0
+
+
+def test_claude_sessions_record_the_routine_model_and_past_ones_stay_on_the_previous(tmp_path):
+    h = Harness(tmp_path)
+    h.cfg.providers["claude"] = {
+        "model": "Opus 5.5", "effort": "medium", "previous_model": "Fable 5.2",
+    }
+    h.store.upsert_cost(h.now, provider="claude", external_id="cse-old", role="build",
+                        status="unreported", repo="o/r", issue=4)
+    h.engine.label_past_claude_models(h.now)
+    old = next(row for row in h.store.costs() if row["external_id"] == "cse-old")
+    assert old["model"] == "Fable 5.2"
+    h.engine.record_session(None, 5, "claude", "build", Launch("cse-new", "https://claude.ai/code/cse-new"))
+    new = next(row for row in h.store.costs() if row["external_id"] == "cse-new")
+    assert new["model"] == "Opus 5.5 · medium"
+    h.store.upsert_cost(h.now, provider="claude", external_id="cse-later", role="build",
+                        status="unreported", repo="o/r", issue=6)
+    h.engine.label_past_claude_models(h.now)
+    later = next(row for row in h.store.costs() if row["external_id"] == "cse-later")
+    assert later["model"] == ""
+
+
+def test_cursor_sessions_record_the_model_they_were_launched_with(tmp_path):
+    h = Harness(tmp_path)
+    h.cfg.providers["cursor"] = {"model": "grok-4.7"}
+    h.engine.record_session(None, 4, "cursor", "review", Launch("bc-1", "https://cursor.com/agents/bc-1"))
+    assert h.store.costs()[0]["model"] == "grok-4.7"
+    h.engine._write_cost(
+        h.store.costs()[0],
+        {"status": "known", "basis": "cursor", "charged_usd": 0, "list_usd": 1.5, "part_id": ""},
+        "review", h.now)
+    assert h.store.costs()[0]["model"] == "grok-4.7"
+    h.store.upsert_cost(h.now, provider="cursor", external_id="bc-old", part_id="run-1", role="build",
+                        status="known", charged_usd=0, list_usd=2, repo="o/r", issue=4, model="")
+    h.engine.refresh_costs()
+    old = next(row for row in h.store.costs() if row["external_id"] == "bc-old")
+    assert old["model"] == "grok-4.7" and old["list_usd"] == 2
+
+
 def test_story_triggered_alone_gets_its_epic_as_context(tmp_path):
     h = bmad_epic(tmp_path)
     h.gh.issues[1]["labels"].discard("ready-for-agent")
@@ -1153,5 +1249,162 @@ def test_claude_provider_follows_ci_and_refires_on_follow_up(monkeypatch):
     cfg = Config(repo="o/r", state_dir="/tmp/x")
     cc = providers.ClaudeCloud(cfg, {"routine_id": "trig_1", "token_env": "CT"})
     assert cc.follows_ci is True                   # class attribute, not set by a fake
-    cc.follow_up("sess-1", "review findings here")
+    launched = cc.follow_up("sess-1", "review findings here")
     assert sent["text"] == "review findings here"  # follow_up actually re-fires the routine
+    assert launched.external_id == "sess-2"        # the new session, so its cost can be kept
+
+
+def test_cursor_follow_up_returns_the_run_and_usage_is_fetched(monkeypatch):
+    from harness import providers
+    monkeypatch.setenv("CK", "k")
+    replies = {"POST /v1/agents/bc-1/runs": {"run": {"id": "run-9"}},
+               "GET /v1/agents/bc-1/usage": {"runs": [
+                   {"id": "run-9", "cost": {"chargedCents": 10, "rawCostCents": 10}}]}}
+
+    def post(url, headers, payload=None, method="POST"):
+        return replies[f"{method} {url.removeprefix('https://api.cursor.com')}"]
+
+    monkeypatch.setattr(providers, "_post_json", post)
+    cfg = Config(repo="o/r", state_dir="/tmp/x")
+    cursor = providers.CursorCloud(cfg, {"api_key_env": "CK"})
+    launch = cursor.follow_up("bc-1", "fix the tests")
+    assert launch.external_id == "bc-1" and launch.part_id == "run-9"
+    assert cursor.usage("bc-1")["runs"][0]["id"] == "run-9"
+
+
+def test_past_sessions_are_recovered_from_the_event_log(h):
+    h.store.create_run(h.now, repo="o/r", issue=4, provider="claude", state="merged")
+    h.store.event(
+        h.now, "o/r", 4,
+        "review 1 of abcdef0 started with cursor "
+        "https://cursor.com/agents/bc-11111111-2222-3333-4444-555555555555")
+    h.store.event(
+        h.now, "o/r", 4,
+        "build started with claude (attempt 1) https://claude.ai/code/cse_01OLD")
+    h.engine.backfill_costs()
+    rows = list(h.store.costs())
+    cursor = next(r for r in rows if r["provider"] == "cursor")
+    claude = next(r for r in rows if r["provider"] == "claude")
+    assert cursor["external_id"] == "bc-11111111-2222-3333-4444-555555555555"
+    assert cursor["role"] == "review" and cursor["issue"] == 4 and cursor["status"] == "pending"
+    assert cursor["run_id"] == h.last(4)["id"]
+    assert claude["external_id"] == "cse_01OLD" and claude["status"] == "unreported"
+    assert "subscription" in claude["note"]
+    h.engine.backfill_costs()
+    assert len(h.store.costs()) == 2                     # a second pass does not duplicate them
+
+
+def test_a_usage_error_does_not_pause_the_provider(h):
+    def usage(_agent):
+        raise LaunchError("HTTP 500: down")
+
+    h.cursor.usage = usage
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, 1, checks="passed")
+    h.tick()                                   # pull request noticed
+    h.tick()                                   # review starts, and the usage read fails
+    assert not h.engine.paused("cursor")
+    row = next(r for r in h.store.costs() if r["provider"] == "cursor" and r["part_id"] == "")
+    assert row["status"] == "pending" and "HTTP 500" in row["note"]
+
+    h.cursor.usage = lambda _agent: (_ for _ in ()).throw(LaunchError("HTTP 404: gone"))
+    h.tick()
+    row = next(r for r in h.store.costs() if r["provider"] == "cursor" and r["part_id"] == "")
+    assert row["status"] == "unreported" and "HTTP 404" in row["note"]
+
+
+def test_cursor_build_and_follow_up_are_priced_apart(h):
+    sent = {"follow": False}
+
+    def follow_up(external_id, text):
+        sent["follow"] = True
+        h.cursor.followups.append((external_id, text))
+        return Launch(external_id, part_id="run-follow")
+
+    def usage(_agent):
+        runs = [{"id": "run-build", "createdAt": "2026-12-01T00:00:00Z",
+                 "usage": {"inputTokens": 10, "outputTokens": 5},
+                 "cost": {"chargedCents": 100, "rawCostCents": 150}}]
+        if sent["follow"]:
+            runs.append({"id": "run-follow", "createdAt": "2026-12-01T01:00:00Z",
+                         "usage": {"inputTokens": 2, "outputTokens": 2},
+                         "cost": {"chargedCents": 0, "rawCostCents": 40}})
+        return {"runs": runs}
+
+    h.cursor.follow_up = follow_up
+    h.cursor.usage = usage
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed")
+    h.tick(); h.tick(); h.tick()
+    assert h.cursor.followups
+    by_part = {r["part_id"]: r for r in h.store.costs() if r["status"] != "agent"}
+    assert by_part["run-build"]["role"] == "build"
+    assert by_part["run-build"]["charged_usd"] == 1 and by_part["run-build"]["list_usd"] == 1.5
+    assert by_part["run-follow"]["role"] == "follow_up"
+    assert by_part["run-follow"]["charged_usd"] == 0 and by_part["run-follow"]["list_usd"] == 0.4
+
+
+def test_a_claude_follow_up_is_recorded_without_a_price(h):
+    h.claude.follow_up = lambda external_id, text: Launch(
+        "cse_new", "https://claude.ai/code/cse_new")
+    h.gh.add_issue(1)
+    h.tick()
+    h.gh.open_pr(10, 1, checks="passed")
+    h.tick(); h.tick()
+    h.approve(10, "request_changes")
+    h.tick()
+    row = next(r for r in h.store.costs() if r["external_id"] == "cse_new")
+    assert row["role"] == "follow_up" and row["status"] == "unreported"
+    assert row["charged_usd"] is None and "subscription" in row["note"]
+
+
+def test_plan_usage_is_read_once_per_ten_minutes(h):
+    import json
+    calls = {"n": 0}
+
+    def reader():
+        calls["n"] += 1
+        return {"windows": [{"label": "Weekly", "percent": 40, "resets_at": "2026-12-12T05:00:00Z"}],
+                "breakdown": [{"name": "Claude Code", "share": 100, "of_limit": 40}], "error": ""}
+
+    h.engine.subscription_reader = reader
+    h.engine.refresh_subscription()
+    h.engine.refresh_subscription()
+    assert calls["n"] == 1
+    h.now += 11 * 60
+    h.engine.refresh_subscription()
+    assert calls["n"] == 2
+    stored = json.loads(h.store.get_meta("subscription_usage"))
+    assert stored["windows"][0]["percent"] == 40
+
+
+def test_a_rate_limit_keeps_the_bars_already_read(h):
+    import json
+    h.engine.subscription_reader = lambda: {
+        "windows": [{"label": "Weekly", "percent": 10, "resets_at": ""}],
+        "breakdown": [], "error": ""}
+    h.engine.refresh_subscription()
+    h.now += 11 * 60
+    h.engine.subscription_reader = lambda: {"error": "The usage endpoint is rate limited.", "keep": True}
+    h.engine.refresh_subscription()
+    stored = json.loads(h.store.get_meta("subscription_usage"))
+    assert stored["windows"][0]["percent"] == 10
+    assert "rate limited" in stored["error"]
+
+
+def test_a_local_run_records_the_estimate_from_its_log(h, tmp_path):
+    work = tmp_path / "work"
+    work.mkdir()
+    log = work / "run-1.log"
+    log.write_text(
+        '{"type":"result","subtype":"success","total_cost_usd":0.5,'
+        '"model_usage":{"claude-sonnet":{"inputTokens":10,"outputTokens":2,"costUSD":0.5}}}\n')
+    h.cfg.providers = {"local": {"workdir": str(work)}}
+    h.local.launch = lambda prompt, pr=None: Launch("42", str(log))
+    h.gh.add_issue(1, labels=("ready-for-agent", "runner:vps"))
+    h.tick()
+    row = next(r for r in h.store.costs() if r["provider"] == "local")
+    assert row["status"] == "known" and row["basis"] == "estimate"
+    assert row["charged_usd"] is None and row["list_usd"] == 0.5
+    assert row["input_tokens"] == 10 and row["model"] == "claude-sonnet"

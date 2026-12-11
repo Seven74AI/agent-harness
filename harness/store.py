@@ -52,7 +52,40 @@ CREATE TABLE IF NOT EXISTS events (
     message TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS costs (
+    id INTEGER PRIMARY KEY,
+    run_id INTEGER,
+    repo TEXT NOT NULL DEFAULT '',
+    issue INTEGER,
+    provider TEXT NOT NULL,
+    role TEXT NOT NULL,              -- build | review | follow_up | retrospective
+    external_id TEXT NOT NULL,       -- provider session or agent id
+    part_id TEXT NOT NULL DEFAULT '', -- one Cursor run; empty for a whole session
+    url TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending', -- pending | known | unreported | agent
+    basis TEXT NOT NULL DEFAULT '',         -- cursor | estimate | ''
+    charged_usd REAL,                -- billed dollars; 0 is a real zero, not "unknown"
+    list_usd REAL,                   -- model price, or a local Claude estimate
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    cache_read_tokens INTEGER,
+    cache_write_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    model TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT '', -- JSON list of per-model figures
+    note TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS costs_identity ON costs(provider, external_id, part_id);
 """
+
+
+COST_FIELDS = {
+    "run_id", "repo", "issue", "role", "url", "status", "basis", "charged_usd", "list_usd",
+    "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
+    "model", "detail", "note",
+}
 
 
 class Store:
@@ -108,6 +141,54 @@ class Store:
         rows = self.db.execute(
             "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
         return rows[::-1]
+
+    def linked_events(self, repo):
+        """Events that mention a session URL, oldest first."""
+        return self.db.execute(
+            "SELECT issue, message FROM events WHERE repo = ? AND instr(message, 'https://') > 0 "
+            "ORDER BY id", (repo,)).fetchall()
+
+    def ensure_cost(self, now, *, provider, external_id, part_id="", **fields):
+        """Insert a cost line once. A line already recorded is left as it is."""
+        row = self.db.execute(
+            "SELECT id FROM costs WHERE provider = ? AND external_id = ? AND part_id = ?",
+            (provider, external_id, part_id)).fetchone()
+        if row:
+            return row["id"]
+        return self.upsert_cost(now, provider=provider, external_id=external_id,
+                                part_id=part_id, **fields)
+
+    def upsert_cost(self, now, *, provider, external_id, part_id="", **fields):
+        """Insert or update one cost line. Only the fields passed are written."""
+        unknown = set(fields) - COST_FIELDS
+        if unknown:
+            raise ValueError(f"unknown cost fields {sorted(unknown)}")
+        row = self.db.execute(
+            "SELECT id FROM costs WHERE provider = ? AND external_id = ? AND part_id = ?",
+            (provider, external_id, part_id)).fetchone()
+        fields["updated_at"] = now
+        if row:
+            sets = ", ".join(f"{name} = ?" for name in fields)
+            self.db.execute(f"UPDATE costs SET {sets} WHERE id = ?", [*fields.values(), row["id"]])
+            self.db.commit()
+            return row["id"]
+        if "role" not in fields:
+            raise ValueError("role is required")
+        fields.update(provider=provider, external_id=external_id, part_id=part_id, created_at=now)
+        for name, default in (("repo", ""), ("url", ""), ("status", "pending"), ("basis", ""),
+                              ("model", ""), ("detail", ""), ("note", "")):
+            fields.setdefault(name, default)
+        cols = ", ".join(fields)
+        marks = ", ".join("?" for _ in fields)
+        cur = self.db.execute(f"INSERT INTO costs ({cols}) VALUES ({marks})", list(fields.values()))
+        self.db.commit()
+        return cur.lastrowid
+
+    def costs(self):
+        """Every cost line, with the harness run's state when it still has one."""
+        return self.db.execute(
+            "SELECT c.*, r.state AS run_state, r.updated_at AS run_updated "
+            "FROM costs c LEFT JOIN runs r ON r.id = c.run_id ORDER BY c.id").fetchall()
 
     def get_meta(self, key, default=""):
         row = self.db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()

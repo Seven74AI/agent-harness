@@ -98,6 +98,190 @@ def queue(meta):
     return items
 
 
+def _saved_epics(meta):
+    """Epics the dispatcher has recorded, keyed so a repo with a board is not rebuilt from notes."""
+    epics = []
+    covered = set()
+    for key, text in meta.items():
+        if not key.startswith("board:"):
+            continue
+        repo = key[len("board:"):]
+        try:
+            data = json.loads(text)
+        except ValueError:
+            continue
+        rows = data.get("epics") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or not rows:
+            continue
+        covered.add(repo)
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("issue"), int):
+                continue
+            stories = []
+            for story in row.get("stories") or []:
+                if isinstance(story, dict) and isinstance(story.get("issue"), int):
+                    labels = story.get("labels") if isinstance(story.get("labels"), list) else []
+                    stories.append({
+                        "issue": story["issue"],
+                        "title": story.get("title") if isinstance(story.get("title"), str) else "",
+                        "state": story.get("state") if isinstance(story.get("state"), str) else "",
+                        "labels": [label for label in labels if isinstance(label, str)],
+                    })
+            epics.append({
+                "repo": repo, "issue": row["issue"],
+                "title": row.get("title") if isinstance(row.get("title"), str) else "",
+                "stories": stories,
+            })
+    return epics, covered
+
+
+def _epics_from_queue(meta, covered):
+    """Waiting epics and blocked stories, until a pass has recorded the real story list."""
+    epics = {}
+    for item in queue(meta):
+        if item["repo"] in covered:
+            continue
+        if item["kind"] == "epic":
+            epics.setdefault((item["repo"], item["issue"]), {
+                "repo": item["repo"], "issue": item["issue"], "title": item["title"], "stories": [],
+            })
+            continue
+        if not item["epic"]:
+            continue
+        key = (item["repo"], item["epic"])
+        epic = epics.setdefault(key, {
+            "repo": item["repo"], "issue": item["epic"], "title": item["epic_title"], "stories": [],
+        })
+        if not epic["title"]:
+            epic["title"] = item["epic_title"]
+        epic["stories"].append({
+            "issue": item["issue"], "title": item["title"], "state": "open", "labels": [],
+        })
+    return list(epics.values())
+
+
+def _waits(meta):
+    found = {}
+    for key, text in meta.items():
+        if not key.startswith("story_waits:"):
+            continue
+        repo = key[len("story_waits:"):]
+        try:
+            rows = json.loads(text)
+        except ValueError:
+            continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            item = _story_queue_item(repo, row)
+            if item:
+                found[(repo, item["issue"])] = [w["issue"] for w in item["waiting_on"]]
+    return found
+
+
+def _story_phase(story, run, waiting_on, person_held):
+    """(phase, label, detail) for one story row."""
+    if run is not None and run["state"] == "building":
+        return "building", "Building", ""
+    if run is not None and run["state"] == "pr_open":
+        name, attention = stage(run)
+        label = {"ci": "CI", "review": "Review", "merge": "Merge"}.get(name, name)
+        if attention:
+            return "attention", "Attention", run["note"] or ""
+        return name, label, ""
+    if run is not None and run["state"] == "needs_human":
+        return "person", "Needs you", run["error"] or ""
+    if run is not None and run["state"] == "failed":
+        return "failed", "Retrying", run["error"] or ""
+    if waiting_on:
+        return "blocked", "Blocked", ", ".join(f"#{n}" for n in waiting_on)
+    labels = set(story.get("labels") or [])
+    if person_held or "hitl" in labels or "needs-human" in labels:
+        if "hitl" in labels:
+            detail = "hitl"
+        elif "needs-human" in labels:
+            detail = "needs-human"
+        else:
+            detail = ""
+        return "person", "Needs you", detail
+    if story.get("state") == "closed" or (run is not None and run["state"] == "merged"):
+        return "merged", "Merged", ""
+    return "ready", "Not started", ""
+
+
+_ACTIVE_PHASES = {"building", "ci", "review", "merge", "attention", "failed"}
+
+
+def _epic_rank(phases, waiting_on):
+    """Active work first, an epic held by another issue next, a finished epic last."""
+    if phases and all(phase == "merged" for phase in phases):
+        return 2
+    if waiting_on and not any(phase in _ACTIVE_PHASES for phase in phases):
+        return 1
+    if not phases:
+        return 1
+    return 0
+
+
+def board_view(meta, runs, cost_rows):
+    """Epics with their stories in order, and the cost of each story and of the epic."""
+    by_issue = {}
+    for row in cost_rows:
+        if row["status"] == "agent" or not row["issue"]:
+            continue
+        by_issue.setdefault((row["repo"], int(row["issue"])), []).append(row)
+    latest = {(run["repo"], int(run["issue"])): run for run in runs}
+    waits = _waits(meta)
+    held_by = {}
+    people = {}
+    waiting_on = {}
+    for item in queue(meta):
+        if item["kind"] != "epic":
+            continue
+        key = (item["repo"], item["issue"])
+        held_by[key] = {p["issue"] for p in item["waiting_on_person"]}
+        people[key] = item["waiting_on_person"]
+        waiting_on[key] = item["waiting_on"]
+    saved, covered = _saved_epics(meta)
+    epics = saved + _epics_from_queue(meta, covered)
+    cards = []
+    for epic in epics:
+        key = (epic["repo"], epic["issue"])
+        story_rows = []
+        story_costs = []
+        for story in epic["stories"]:
+            rows = by_issue.get((epic["repo"], story["issue"]), [])
+            story_costs.extend(rows)
+            phase, label, detail = _story_phase(
+                story, latest.get((epic["repo"], story["issue"])),
+                waits.get((epic["repo"], story["issue"]), []),
+                story["issue"] in held_by.get(key, set()))
+            story_rows.append({
+                "issue": story["issue"], "title": story["title"],
+                "issue_url": _issue_url(epic["repo"], story["issue"]),
+                "phase": phase, "phase_label": label, "detail": detail,
+                "cost": _presented(rows),
+            })
+        own_rows = [] if any(story["issue"] == epic["issue"] for story in epic["stories"]) \
+            else by_issue.get(key, [])
+        everyone = story_costs + own_rows
+        phases = [story["phase"] for story in story_rows]
+        blocks = waiting_on.get(key, [])
+        cards.append({
+            "repo": epic["repo"], "issue": epic["issue"], "title": epic["title"],
+            "issue_url": _issue_url(epic["repo"], epic["issue"]),
+            "done": sum(phase == "merged" for phase in phases), "total": len(story_rows),
+            "rank": _epic_rank(phases, blocks),
+            "waiting_on": blocks,
+            "waiting_on_person": people.get(key, []),
+            "cost": _presented(everyone),
+            "own": _presented(own_rows),
+            "stories": story_rows,
+        })
+    cards.sort(key=lambda card: (card["rank"], card["repo"], card["issue"]))
+    return cards
+
+
 def stage(run):
     """(stage, needs_attention) for an active run, from its state and note."""
     if run["state"] == "building":
@@ -112,7 +296,122 @@ def stage(run):
     return "ci", note.startswith(("CI failed", "pull request is a draft"))
 
 
-def _run(row, now):
+def _models(detail):
+    try:
+        data = json.loads(detail) if detail else []
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    return [{"model": item.get("model") or "", "list_usd": item.get("list_usd")}
+            for item in data if isinstance(item, dict)]
+
+
+_ROLE_ORDER = ("build", "review", "follow_up", "retrospective")
+
+
+def _rollup(rows):
+    charged = [row["charged_usd"] for row in rows if row["charged_usd"] is not None]
+    listed = [row["list_usd"] for row in rows if row["list_usd"] is not None]
+    return {
+        "charged_usd": sum(charged) if charged else None,
+        "list_usd": sum(listed) if listed else None,
+        "unreported": sum(row["status"] == "unreported" for row in rows),
+        "sessions": len(rows),
+    }
+
+
+def _row_models(row):
+    names = []
+    if row["model"]:
+        names.append(row["model"])
+    for entry in _models(row["detail"]):
+        if entry["model"] and entry["model"] not in names:
+            names.append(entry["model"])
+    return names
+
+
+def _cost_parts(rows):
+    """One figure per provider and role, so a Cursor build is not shown as a review."""
+    grouped = {}
+    for row in rows:
+        grouped.setdefault((row["provider"], row["role"]), []).append(row)
+    parts = []
+    for (provider, role), items in grouped.items():
+        models = []
+        for row in items:
+            for name in _row_models(row):
+                if name not in models:
+                    models.append(name)
+        parts.append({"provider": provider, "role": role, "models": models, **_rollup(items)})
+    parts.sort(key=lambda part: (
+        _ROLE_ORDER.index(part["role"]) if part["role"] in _ROLE_ORDER else len(_ROLE_ORDER),
+        part["provider"]))
+    return parts
+
+
+def _presented(rows):
+    if not rows:
+        return None
+    return {**_rollup(rows), "parts": _cost_parts(rows)}
+
+
+def _cost_line(row, now):
+    return {
+        "id": row["id"], "run_id": row["run_id"], "repo": row["repo"], "issue": row["issue"],
+        "issue_url": _issue_url(row["repo"], row["issue"]) if row["issue"] else "",
+        "role": row["role"], "provider": row["provider"], "status": row["status"],
+        "basis": row["basis"], "charged_usd": row["charged_usd"], "list_usd": row["list_usd"],
+        "input_tokens": row["input_tokens"], "output_tokens": row["output_tokens"],
+        "cache_read_tokens": row["cache_read_tokens"], "cache_write_tokens": row["cache_write_tokens"],
+        "reasoning_tokens": row["reasoning_tokens"], "model": row["model"],
+        "models": _models(row["detail"]), "part_id": row["part_id"], "note": row["note"],
+        "url": row["url"] if isinstance(row["url"], str) and row["url"].startswith("https://") else "",
+        "ago_s": int(now - row["created_at"]) if row["created_at"] else None,
+    }
+
+
+def subscription_view(meta, now):
+    """The Claude plan bars the dispatcher stored, or None before the first read."""
+    raw = meta.get("subscription_usage")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    windows = [{"label": item["label"], "percent": item["percent"], "resets_at": item.get("resets_at") or ""}
+               for item in data.get("windows") or []
+               if isinstance(item, dict) and isinstance(item.get("label"), str)
+               and isinstance(item.get("percent"), (int, float))]
+    breakdown = [{"name": item["name"], "share": item.get("share"), "of_limit": item.get("of_limit")}
+                 for item in data.get("breakdown") or []
+                 if isinstance(item, dict) and isinstance(item.get("name"), str)]
+    fetched = data.get("fetched_at")
+    return {"windows": windows, "breakdown": breakdown, "error": data.get("error") or "",
+            "ago_s": int(now - fetched) if isinstance(fetched, (int, float)) else None}
+
+
+def cost_report(rows, now):
+    """Totals and one line per session. An `agent` row is the Cursor agent, not a charge."""
+    visible = [row for row in rows if row["status"] != "agent"]
+    by_run = {}
+    grouped = {}
+    for row in visible:
+        if row["run_id"] is not None:
+            by_run.setdefault(row["run_id"], []).append(row)
+        grouped.setdefault(row["provider"], []).append(row)
+    return {
+        "totals": _rollup(visible),
+        "by_provider": [{"provider": name, **_rollup(items)} for name, items in sorted(grouped.items())],
+        "by_run": {run_id: _rollup(items) for run_id, items in by_run.items()},
+        "lines": [_cost_line(row, now) for row in reversed(visible)],
+    }
+
+
+def _run(row, now, cost=None):
     repo = row["repo"]
     out = {k: row[k] for k in ("id", "repo", "issue", "title", "provider", "state", "attempt",
                                "pr", "note", "error", "review_provider", "review_rounds")}
@@ -126,6 +425,8 @@ def _run(row, now):
     out["duration_s"] = int(row["updated_at"] - row["launched_at"])
     if row["state"] in ("building", "pr_open"):
         out["stage"], out["attention"] = stage(row)
+    if cost:
+        out["cost"] = cost
     return out
 
 
@@ -254,6 +555,13 @@ def snapshot(db_path, cfgs, now=None):
             "AVG(CASE WHEN state = 'merged' THEN updated_at - launched_at END) AS avg_merge_s "
             "FROM runs WHERE launched_at > ? GROUP BY provider ORDER BY provider",
             (now - 30 * DAY,)).fetchall()
+        latest = db.execute(
+            "SELECT * FROM runs WHERE id IN (SELECT MAX(id) FROM runs GROUP BY repo, issue)"
+        ).fetchall()
+        try:
+            cost_rows = db.execute("SELECT * FROM costs ORDER BY id").fetchall()
+        except sqlite3.OperationalError:
+            cost_rows = []
     finally:
         db.close()
     last_tick = float(meta.get("last_tick", 0))
@@ -266,6 +574,7 @@ def snapshot(db_path, cfgs, now=None):
         health = "stale"
     else:
         health = "running"
+    costs = cost_report(cost_rows, now)
     return {
         "now": int(now),
         "repos": [c.repo for c in cfgs],
@@ -276,9 +585,12 @@ def snapshot(db_path, cfgs, now=None):
         "weights": cfg.weights,
         "week": {"merged": week.get("merged", 0), "needs_human": week.get("needs_human", 0),
                  "failed": week.get("failed", 0)},
-        "active": [_run(r, now) for r in active],
+        "active": [_run(r, now, costs["by_run"].get(r["id"])) for r in active],
         "queue": queue(meta),
-        "recent": [_run(r, now) for r in recent],
+        "board": board_view(meta, latest, cost_rows),
+        "recent": [_run(r, now, costs["by_run"].get(r["id"])) for r in recent],
+        "costs": {key: costs[key] for key in ("totals", "by_provider", "lines")},
+        "subscription": subscription_view(meta, now),
         "providers": [{**dict(p), "avg_merge_s": int(p["avg_merge_s"] or 0)} for p in providers],
         "events": [{"ago_s": int(now - e["ts"]), "repo": e["repo"], "issue": e["issue"],
                     "message": e["message"]} for e in events],

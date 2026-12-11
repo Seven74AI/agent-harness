@@ -183,6 +183,27 @@ that comments under your own account, as Claude does, cannot be told apart
 from the build agent this way, so leave it unlisted and it is checked by token
 only.
 
+## Costs
+
+Every session the harness starts is a line on the dashboard and in
+`harness status`: the build, each review round, each follow-up, and a
+retrospective.
+
+| Source | What the figure is |
+|---|---|
+| Cursor | Charged is what the bill moved by, from `GET /v1/agents/{id}/usage`, per run. `$0.00` means the tokens were included in the plan. List is the model price before plan and credits. |
+| Local Claude | Claude Code's own estimate (`total_cost_usd` in the run log), with a per-model breakdown when the log has one. It is not a bill. |
+| Claude cloud | The routine API returns the session and no dollar amount. The line is kept and marked not reported. The session draws subscription usage. |
+
+A follow-up that already ran before its session id was stored cannot be priced
+after the fact. Follow-ups from here on are kept.
+
+The Claude plan is a separate reading. The dispatcher asks the same usage
+endpoint as Claude Code's `/usage` command, using the `claude` sign-in on this
+machine, and the dashboard shows the weekly bars. That is a percent of the
+plan for the whole account, shared with chats and local sessions. It is not a
+dollar price for one ticket.
+
 ## Approval by a GitHub App
 
 GitHub does not let an account approve its own pull request, and cloud agents
@@ -258,15 +279,26 @@ health, builds in flight with their stage (build, CI, review, merge) and links
 to the agent session and pull request, a queue, recent results, a per-provider
 comparison, and the event log. It refreshes every 10 seconds.
 
-The queue is read from the dispatcher's database. An epic the dispatcher is
-holding shows with its title and the issue it is waiting on. A story parked for
-a person shows on that epic as `hitl` or `needs-human`. A story the dispatcher
-skipped because another open issue blocks it shows on its own row, with that
-issue and, when it has one, its epic. A later epic waits until every story of
-the blocking epic is closed. The blocking epic can stay open for its
-retrospective. Titles are saved when a pass reaches the epic, including when the
-wait text is unchanged, so no extra comment is posted. Until that pass, the row
-shows the issue number.
+Epics and stories are one board. Each epic is a card: its stories in the order
+they have on the epic, how many are merged, and the cost of the epic. That
+figure is every story's sessions plus the retrospective on the epic itself.
+Each story and the epic show one line per provider and role, so a Cursor build
+stays a build when Claude reviews it, and a Claude build stays a build when
+Cursor reviews it. Charged is what was billed (zero means the plan covered it).
+List is the model price, or a local estimate. The model on a Cursor line is the
+one the harness launched: the usage API does not name it. A local log names the
+models Claude Code reported. A Claude cloud session is counted as not reported,
+with no model, because that API returns neither. An epic with work in flight is
+listed before one that is waiting on another issue, and a finished epic goes last.
+
+The dispatcher records the story list when it opens an epic, and reads a few
+remembered epics again every pass so a finished epic keeps its stories after
+its label is removed. An epic that finished earlier is remembered from its
+note, even when no title was saved, and is read the same way. Until that first
+record, the board shows the epics and blocked stories it already knows about. A story parked for a person shows as
+needs you. A story skipped because another open issue blocks it shows as
+blocked, with that issue. A later epic waits until every story of the blocking
+epic is closed. The blocking epic can stay open for its retrospective.
 
 Local runs (`runner:vps`) have no session page, so their card links to an
 **Agent log** page instead. It shows the agent's messages, the commands it ran
@@ -308,8 +340,11 @@ a provider pause, so keep it behind a login.
 The harness does not choose the model for cloud agents; each provider does:
 
 - **Claude**: the model and effort are set in the scheduled task (Edit, then the
-  model selector in the prompt box). Every build and review started through that
-  task uses them.
+  model selector in the prompt box). The fire call cannot send them. Write the
+  same choice in `providers.claude` as `model` and `effort`, and the board shows
+  it on each Claude line. `previous_model` is applied once to sessions saved
+  before `model` was set, and a later edit does not rewrite them. This routine
+  is Opus 5.5 at medium effort; the sessions before that change were Fable 5.2.
 - **Cursor**: `providers.cursor.model` and `model_params` in the config; without
   them the account default is used.
 - **Local runner**: flags in `providers.local.command`, e.g. `"--effort", "medium"`.

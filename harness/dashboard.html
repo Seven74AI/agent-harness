@@ -87,6 +87,39 @@ td.right, th.right { text-align: right; }
   border-bottom: 1px solid var(--line); }
 .events div:last-child { border-bottom: 0; }
 .clip { max-width: 420px; overflow-wrap: anywhere; }
+.plan { margin-top: 16px; }
+.plan[hidden] { display: none; }
+.plan .row { display: grid; grid-template-columns: 140px 1fr auto; gap: 10px; align-items: center;
+  margin-top: 8px; }
+.meter { height: 8px; background: var(--track); border-radius: 4px; overflow: hidden; }
+.meter > span { display: block; height: 100%; background: var(--info); }
+.meter.warn > span { background: var(--warning); }
+.meter.hot > span { background: var(--critical); }
+
+.epics { display: flex; flex-direction: column; gap: 12px; }
+.epic { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+.epic-head { padding: 14px 16px 12px; }
+.costline { font-weight: 600; text-align: right; }
+.parts { display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
+  font-size: 12px; line-height: 1.35; font-weight: 600; }
+.part { white-space: nowrap; }
+.progress { height: 6px; background: var(--track); border-radius: 3px; margin-top: 10px; overflow: hidden; }
+.progress > span { display: block; height: 100%; background: var(--good); }
+.stories { border-top: 1px solid var(--line); }
+.story { display: grid; grid-template-columns: 36px minmax(0, 1fr) auto minmax(180px, 38%); gap: 4px 14px;
+  align-items: baseline; padding: 9px 16px; border-bottom: 1px solid var(--line); }
+.story:last-child { border-bottom: 0; }
+.story .ord { color: var(--muted); }
+.story.building { box-shadow: inset 3px 0 0 var(--info); }
+.story.ci, .story.review, .story.merge { box-shadow: inset 3px 0 0 var(--info); }
+.story.blocked, .story.person, .story.attention, .story.failed { box-shadow: inset 3px 0 0 var(--warning); }
+.story.merged { box-shadow: inset 3px 0 0 var(--good); }
+.story .money { white-space: nowrap; }
+.wait { margin-top: 6px; }
+@media (max-width: 700px) {
+  .story { grid-template-columns: 28px minmax(0, 1fr); }
+  .story .badge, .story .money { grid-column: 2; }
+}
 </style>
 </head>
 <body>
@@ -101,15 +134,21 @@ td.right, th.right { text-align: right; }
   <div class="banner" id="banner" role="status"><span id="banner-icon"></span><div id="banner-text"></div></div>
 
   <section class="tiles" id="tiles" aria-label="Summary"></section>
+  <section class="plan" id="plan" hidden></section>
 
   <h2>Running now</h2>
   <section id="active"></section>
 
-  <h2>Queue</h2>
-  <section class="panel" id="queue"></section>
+  <h2>Epics and stories</h2>
+  <p class="muted">Stories stay in the epic's order. Each cost line is one provider doing one job — build, review, follow-up, or retrospective — summed across the epic's stories. The model is the one the harness launched when the provider does not report it. A session with no reported price is counted, not given a dollar amount.</p>
+  <section id="epics"></section>
 
   <h2>Recent results</h2>
   <section class="panel" id="recent"></section>
+
+  <h2>Costs</h2>
+  <p class="muted" id="cost-note">Charged is what the provider billed. A charge of $0.00 was included in the plan; list is the model price before plan and credits. Local runs show Claude Code's estimate in the list column. Claude cloud sessions have no dollar amount: the routine API does not report one.</p>
+  <section class="panel" id="costs"></section>
 
   <h2>Providers, last 30 days</h2>
   <section class="panel" id="providers"></section>
@@ -158,6 +197,94 @@ function status(key, labelOverride) {
             labelOverride || label);
 }
 
+function money(usd) {
+  if (usd === null || usd === undefined) return "—";
+  const sign = usd < 0 ? "−" : "";
+  const magnitude = Math.abs(usd);
+  const digits = magnitude > 0 && magnitude < 0.01 ? 4 : 2;
+  return sign + "$" + magnitude.toFixed(digits);
+}
+function compact(n) {
+  if (!n) return "";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+  return String(n);
+}
+function tokenSummary(line) {
+  const bits = [];
+  const add = (n, label) => { if (n) bits.push(label + " " + compact(n)); };
+  add(line.input_tokens, "in");
+  add(line.output_tokens, "out");
+  add(line.cache_read_tokens, "cache read");
+  add(line.cache_write_tokens, "cache write");
+  return bits.join(" · ") || "—";
+}
+const ROLE = {build: "Build", review: "Review", follow_up: "Follow-up", retrospective: "Retrospective"};
+function costText(cost) {
+  if (!cost) return "";
+  const bits = [];
+  if (cost.charged_usd != null) bits.push(money(cost.charged_usd) + " charged");
+  if (cost.list_usd != null) bits.push(money(cost.list_usd) + " list");
+  if (cost.unreported) bits.push(cost.unreported + " not reported");
+  return bits.join(" · ");
+}
+
+function costTileSub(costs) {
+  if (!costs) return "no sessions yet";
+  const bits = [];
+  if (costs.totals.list_usd != null) bits.push(money(costs.totals.list_usd) + " list");
+  if (costs.totals.unreported) bits.push(costs.totals.unreported + " not reported");
+  const by = (costs.by_provider || []).map(p => {
+    const amount = p.charged_usd != null ? money(p.charged_usd) : (p.unreported ? "not reported" : "—");
+    return p.provider + " " + amount;
+  });
+  return [bits.join(" · "), by.join(" · ")].filter(Boolean).join(" · ") || "no sessions yet";
+}
+
+function pct(n) {
+  if (n === null || n === undefined) return "—";
+  const rounded = Math.round(n * 10) / 10;
+  return String(rounded).replace(/\.0$/, "") + "%";
+}
+function resetsIn(iso, now) {
+  const ms = Date.parse(iso || "");
+  if (!iso || Number.isNaN(ms)) return "";
+  const seconds = Math.round(ms / 1000 - now);
+  if (seconds <= 0) return "reset";
+  return "resets in " + ago(seconds);
+}
+function renderPlan(d) {
+  const plan = d.subscription;
+  const host = $("plan");
+  if (!plan || (!(plan.windows || []).length && !plan.error)) {
+    host.replaceChildren();
+    host.hidden = true;
+    return;
+  }
+  host.hidden = false;
+  const used = (plan.breakdown || []).filter(row => row.share > 0);
+  const who = used.length === 1
+    ? `All of this week's plan use is ${used[0].name}.`
+    : used.map(row => `${row.name} ${pct(row.share)}`).join(" · ");
+  host.replaceChildren(el("div", {class: "card"},
+    el("div", {class: "top"},
+      el("span", {class: "title"}, "Claude plan"),
+      el("span", {class: "spacer"}),
+      el("span", {class: "muted"}, plan.ago_s == null ? "" : "read " + ago(plan.ago_s) + " ago")),
+    ...(plan.windows || []).map(window => {
+      const tone = window.percent >= 90 ? "hot" : window.percent >= 75 ? "warn" : "";
+      const width = Math.max(0, Math.min(100, window.percent));
+      return el("div", {class: "row"},
+        el("span", {}, window.label),
+        el("div", {class: "meter " + tone, role: "img", "aria-label": window.label + " " + pct(window.percent)},
+          el("span", {style: "width:" + width + "%"})),
+        el("span", {class: "num"}, pct(window.percent)
+          + (window.resets_at ? " · " + resetsIn(window.resets_at, d.now) : "")));
+    }),
+    who && el("div", {class: "muted", style: "margin-top:8px"}, who),
+    plan.error && el("div", {class: "muted", style: "margin-top:8px"}, plan.error)));
+}
+
 function tile(label, value, sub) {
   return el("div", {class: "tile"}, el("div", {class: "label"}, label),
             el("div", {class: "value num"}, value), el("div", {class: "sub"}, sub));
@@ -178,6 +305,7 @@ function activeCard(r) {
       el("span", {class: "title"}, link(r.issue_url, `${r.repo}#${r.issue}`), " ", r.title),
       el("span", {class: "spacer"}),
       el("span", {class: "badge"}, "built by " + r.provider),
+      costText(r.cost) && el("span", {class: "badge num"}, costText(r.cost)),
       r.attempt > 1 && el("span", {class: "badge"}, "attempt " + r.attempt),
       el("span", {class: "muted num"}, "started " + ago(r.age_s) + " ago")),
     el("div", {class: "steps", role: "img",
@@ -191,29 +319,103 @@ function activeCard(r) {
       link(r.review_url, `Review ${r.review_rounds} by ${r.review_provider} ↗`)));
 }
 
-function queueIssue(item) {
-  return el("span", {},
-    link(item.issue_url, `${item.repo}#${item.issue}`),
-    item.title ? " " + item.title : "",
-    item.kind === "story" && item.epic && el("div", {class: "muted"}, "story of ",
-      link(item.epic_url, `#${item.epic}`), item.epic_title ? " " + item.epic_title : ""));
+function issueLinks(items) {
+  const parts = [];
+  (items || []).forEach((item, i) => {
+    if (i) parts.push(", ");
+    parts.push(link(item.url, `#${item.issue}`));
+  });
+  return parts;
 }
 
-function queueWait(item) {
-  const parts = [];
-  if (item.waiting_on_person.length) {
-    parts.push("A person · ");
-    item.waiting_on_person.forEach((p, i) => {
-      if (i) parts.push(", ");
-      parts.push(link(p.url, `#${p.issue}`), ` (${p.label})`);
-    });
-  } else {
-    item.waiting_on.forEach((w, i) => {
-      if (i) parts.push(", ");
-      parts.push(link(w.url, `#${w.issue}`));
-    });
+function costBits(cost) {
+  const text = costText(cost);
+  return text || "—";
+}
+
+function partText(part) {
+  const bits = [ROLE[part.role] || part.role, part.provider];
+  if (part.models && part.models.length) bits.push(part.models.join(", "));
+  if (part.charged_usd != null) bits.push(money(part.charged_usd) + " charged");
+  if (part.list_usd != null) bits.push(money(part.list_usd) + " list");
+  if (part.unreported) bits.push(part.unreported + " not reported");
+  return bits.join(" · ");
+}
+
+function costView(cost) {
+  if (cost && cost.parts && cost.parts.length) {
+    return el("span", {class: "parts"}, ...cost.parts.map(part => el("span", {class: "part"}, partText(part))));
   }
-  return el("span", {}, ...parts);
+  return costBits(cost);
+}
+
+function storyDetail(story) {
+  if (!story.detail) return null;
+  if (story.phase === "blocked") return "Blocked by " + story.detail;
+  return story.detail;
+}
+
+function storyRow(story, index) {
+  return el("div", {class: "story " + (story.phase || "")},
+    el("span", {class: "ord num"}, index === undefined ? "" : String(index + 1).padStart(2, "0")),
+    el("div", {},
+      link(story.issue_url, `#${story.issue}`),
+      story.title ? " " + story.title : "",
+      storyDetail(story) && el("div", {class: "muted"}, storyDetail(story))),
+    el("span", {class: "badge"}, story.phase_label || ""),
+    el("span", {class: "num money"}, costView(story.cost)));
+}
+
+function epicCard(epic) {
+  const pct = epic.total ? Math.round(100 * epic.done / epic.total) : 0;
+  const wait = [];
+  if (epic.waiting_on && epic.waiting_on.length) {
+    wait.push("Waiting on ", ...issueLinks(epic.waiting_on));
+  }
+  if (epic.waiting_on_person && epic.waiting_on_person.length) {
+    const people = [];
+    epic.waiting_on_person.forEach((person, i) => {
+      if (i) people.push(", ");
+      people.push(link(person.url, `#${person.issue}`), ` (${person.label})`);
+    });
+    if (wait.length) wait.push(". ");
+    wait.push("Waiting on you for ", ...people);
+  }
+  const rows = epic.stories.map((story, index) => storyRow(story, index));
+  if (epic.own) {
+    rows.push(storyRow({
+      issue: epic.issue, title: "Retrospective", issue_url: epic.issue_url,
+      phase: "ready", phase_label: "On this epic", detail: "", cost: epic.own,
+    }));
+  }
+  return el("article", {class: "epic"},
+    el("div", {class: "epic-head"},
+      el("div", {class: "top"},
+        el("span", {class: "title"}, link(epic.issue_url, `#${epic.issue}`),
+           epic.title ? " " + epic.title : ""),
+        epic.rank === 2 && el("span", {class: "badge"}, "Done"),
+        el("span", {class: "spacer"}),
+        el("span", {class: "num costline"}, costView(epic.cost))),
+      el("div", {class: "muted"},
+        epic.total ? `${epic.done} of ${epic.total} stories merged` : "No stories recorded",
+        " · ", epic.repo),
+      wait.length ? el("div", {class: "wait"}, ...wait) : null,
+      epic.total ? el("div", {class: "progress", role: "img",
+        "aria-label": `${epic.done} of ${epic.total} stories merged`},
+        el("span", {style: "width:" + pct + "%"})) : null),
+    rows.length ? el("div", {class: "stories"}, ...rows) : null);
+}
+
+function renderBoard(board) {
+  const root = $("epics");
+  if (!board.length) {
+    root.className = "panel";
+    root.replaceChildren(el("div", {class: "empty"},
+      "No epics yet. Label an epic ready-for-agent and the next pass lists its stories here."));
+    return;
+  }
+  root.className = "epics";
+  root.replaceChildren(...board.map(epicCard));
 }
 
 function table(target, headers, rows, emptyText) {
@@ -276,14 +478,15 @@ function render(d) {
     tile("Builds in flight", `${d.active.length} / ${d.max_concurrent}`,
          attention ? `${attention} need attention` : "none need attention"),
     tile("Merged, last 7 days", d.week.merged, "pull requests merged by the harness"),
-    tile("Handed to you, last 7 days", d.week.needs_human, "issues parked as needs-human"));
+    tile("Handed to you, last 7 days", d.week.needs_human, "issues parked as needs-human"),
+    tile("Charged", (d.costs && d.costs.totals.charged_usd != null) ? money(d.costs.totals.charged_usd) : "—",
+         costTileSub(d.costs)));
+  renderPlan(d);
 
   $("active").replaceChildren(...(d.active.length ? d.active.map(activeCard)
     : [el("div", {class: "panel empty"}, "Nothing is running. Label an issue ready-for-agent to start a build.")]));
 
-  table($("queue"), [["Issue", false, true], ["Waiting on"]],
-    (d.queue || []).map(item => [queueIssue(item), queueWait(item)]),
-    "Nothing is queued.");
+  renderBoard(d.board || []);
 
   table($("recent"), [["Issue"], ["Result"], ["Built by"], ["Took", true], ["When", true], ["Detail", false, true]],
     d.recent.map(r => [
@@ -292,6 +495,26 @@ function render(d) {
       el("span", {}, r.error, r.error && r.pr_url && " · ", link(r.pr_url, `PR #${r.pr} ↗`),
          (r.error || r.pr_url) && r.log_url && " · ", link(r.log_url, "log ↗")),
     ]), "No finished runs yet.");
+
+  const costs = d.costs || {lines: [], totals: {}, by_provider: []};
+  table($("costs"),
+    [["Issue"], ["What"], ["Provider"], ["Charged", true], ["List", true], ["Tokens"], ["When", true]],
+    costs.lines.map(line => {
+      const models = (line.models || []).filter(m => m.model)
+        .map(m => m.model + (m.list_usd == null ? "" : " " + money(m.list_usd))).join("\n");
+      const provider = [line.provider, line.model].filter(Boolean).join(" · ");
+      return [
+        el("span", {}, line.issue ? link(line.issue_url, `${line.repo}#${line.issue}`) : line.repo,
+           line.url ? [" ", link(line.url, "session ↗")] : ""),
+        el("span", {title: line.part_id || ""}, ROLE[line.role] || line.role),
+        el("span", {title: models || line.note || ""}, provider),
+        line.status === "unreported" ? "not reported" : money(line.charged_usd),
+        money(line.list_usd),
+        tokenSummary(line),
+        ago(line.ago_s) + " ago",
+      ];
+    }),
+    "No sessions recorded yet.");
 
   table($("providers"),
     [["Provider"], ["Routing weight", true], ["Builds", true], ["Merged", true], ["Needs you", true],

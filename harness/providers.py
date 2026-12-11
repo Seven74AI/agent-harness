@@ -21,6 +21,7 @@ class LaunchError(Exception):
 class Launch:
     external_id: str
     url: str = ""
+    part_id: str = ""   # one run of an agent that keeps its id across follow-ups
 
 
 class Busy(LaunchError):
@@ -88,8 +89,9 @@ class ClaudeCloud:
 
         Claude cloud sessions cannot be resumed, so a follow-up is a new routine fire
         whose payload is the findings; the new session pushes to the same pull request.
+        Returns that new session. The routine API does not report what it cost.
         """
-        self.launch(text)
+        return self.launch(text)
 
     def exited(self, external_id):
         return False
@@ -137,8 +139,20 @@ class CursorCloud:
         """Start a new run of the same agent, with its conversation and workspace.
 
         Raises Busy while an earlier run is still going (HTTP 409 agent_busy).
+        The returned launch keeps the agent id and carries the new run id, so that
+        run can be priced on its own.
         """
-        self._call(f"/v1/agents/{external_id}/runs", {"prompt": {"text": text[:65536]}})
+        data = self._call(f"/v1/agents/{external_id}/runs", {"prompt": {"text": text[:65536]}})
+        run = data.get("run") if isinstance(data, dict) else None
+        part = run.get("id") if isinstance(run, dict) else ""
+        return Launch(external_id, part_id=str(part or ""))
+
+    def usage(self, external_id):
+        """Billed usage for every run of this agent (`GET /v1/agents/{id}/usage`)."""
+        data = self._call(f"/v1/agents/{external_id}/usage", method="GET")
+        if not isinstance(data, dict):
+            raise LaunchError("unexpected usage response")
+        return data
 
     def find_pr(self, external_id):
         """Number of the pull request the agent's latest run opened on this repo, or None."""

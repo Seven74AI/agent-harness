@@ -17,12 +17,23 @@ import urllib.request
 from datetime import datetime, timezone
 
 from . import prompts
+from .costs import (
+    CLAUDE_UNREPORTED, assign_roles, cursor_lines, external_id_from_url, local_log_cost,
+    read_run_log, sessions_in_message,
+)
 from .github import GitHubError
-from .providers import Busy, LaunchError, Refused
+from .providers import Busy, Launch, LaunchError, Refused
+from .subscription import read_subscription
 
 REPO_FILE = ".agent-harness.toml"
 MAX_INSTRUCTIONS = 4000
 RERUN_GRACE_SECONDS = 300   # after a CI re-run, how long an old failure may still show
+COST_PENDING_FOR = 24 * 3600    # how long a line with no figure is asked again
+COST_SETTLE_FOR = 2 * 3600      # after a run finishes, billing can still move
+COST_READS_PER_TICK = 20        # usage calls in one pass; the rest wait for the next
+SUBSCRIPTION_EVERY = 10 * 60    # plan bars; the endpoint rate-limits when asked often
+BOARD_EVERY = 10 * 60           # how often a remembered epic is read again
+BOARD_PER_TICK = 3              # epics refreshed in one pass, besides the ones just opened
 
 BLOCKED_RE = re.compile(r"blocked\s+by", re.I)
 REF_RE = re.compile(r"(?:#|/issues/)(\d+)")
@@ -43,6 +54,15 @@ def blockers(body):
     return nums
 
 
+def _launched_model(settings):
+    """The model this provider was asked to use, including effort when the config names one."""
+    model = (settings or {}).get("model") or ""
+    effort = (settings or {}).get("effort") or ""
+    if model and effort:
+        return f"{model} · {effort}"
+    return model if isinstance(model, str) else ""
+
+
 def label_names(issue):
     return [l["name"] for l in issue.get("labels", [])]
 
@@ -60,6 +80,7 @@ class Engine:
         self.notifier = notifier or self._post_notification
         self._base = (cfg.base_branch, cfg.build_instructions)  # as set on this machine
         self._repo_file_problem = ""
+        self.subscription_reader = read_subscription
 
     # ---- reporting ---------------------------------------------------------
 
@@ -199,6 +220,18 @@ class Engine:
     def tick(self):
         self.store.set_meta("last_tick", self.clock())
         try:
+            self.label_past_claude_models(self.clock())
+        except Exception as e:
+            print(f"costs: claude model label failed, will retry: {e!r}", flush=True)
+        try:
+            self.refresh_subscription()
+        except Exception as e:
+            print(f"subscription usage: {e!r}", flush=True)
+        try:
+            self.backfill_costs()
+        except Exception as e:
+            print(f"costs: backfill failed, will retry: {e!r}", flush=True)
+        try:
             self.advance_audit_prs()
         except GitHubError as e:
             print(f"audit removal: github error, will retry: {e}", flush=True)
@@ -218,10 +251,16 @@ class Engine:
             self.intake()
         except GitHubError as e:
             print(f"intake: github error, will retry: {e}", flush=True)
+        try:
+            self.refresh_costs()
+        except Exception as e:
+            print(f"costs: refresh failed, will retry: {e!r}", flush=True)
 
     def intake(self):
+        self._board_seen = set()
         capacity = self.cfg.max_concurrent - len(self.store.active_runs())  # all repos
         if capacity <= 0:
+            self.refresh_remembered_epics()
             return
         issues = self.gh.issues_with_label(self.cfg.label_trigger)
         if issues:
@@ -252,10 +291,12 @@ class Engine:
                 parent = self.gh.parent(n)
                 if parent and self.cfg.label_epic in label_names(parent):
                     epic = parent
+                    self.remember_board(epic, self.gh.sub_issues(epic["number"]))
             if self.start(issue, last, epic):
                 capacity -= 1
         if scanned_all:
             self.store.set_meta(f"story_waits:{self.cfg.repo}", json.dumps(waits, ensure_ascii=False))
+        self.refresh_remembered_epics()
 
     def blocked(self, issue):
         """Open prerequisites: `Blocked by #N` lines in the body, or GitHub's own relation."""
@@ -302,6 +343,7 @@ class Engine:
         """The epic's sub-issues that an agent may build now, in the epic's order."""
         n = epic["number"]
         subs = self.gh.sub_issues(n)
+        self.remember_board(epic, subs)
         if not subs:
             self.epic_note(n, "⚠️ This epic has no sub-issues, so there is nothing to build. "
                               "Publish its stories as sub-issues.", epic.get("title") or "")
@@ -445,6 +487,7 @@ class Engine:
         pending = [ln for ln in (self.store.get_meta("retros") or "").splitlines() if ln]
         pending.append(f"{self.cfg.repo} {n} {started}")
         self.store.set_meta("retros", "\n".join(pending))
+        self.record_session(None, n, names[0], "retrospective", launch)
         self.log(n, f"retrospective started with {names[0]} {launch.url}")
 
     def advance_retrospectives(self):
@@ -491,6 +534,74 @@ class Engine:
         self.log(n, text)
         self.notify(f"Epic #{n} needs a human: the retrospective did not finish")
 
+    def remember_board(self, epic, stories):
+        """Keep this epic's stories, in the parent's order, for the dashboard."""
+        if not self.cfg.bmad or not isinstance(epic, dict) or not isinstance(epic.get("number"), int):
+            return
+        key = f"board:{self.cfg.repo}"
+        try:
+            data = json.loads(self.store.get_meta(key) or "{}")
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        kept = [row for row in data.get("epics") or []
+                if isinstance(row, dict) and row.get("issue") != epic["number"]]
+        kept.append({
+            "issue": epic["number"],
+            "title": epic.get("title") or "",
+            "seen_at": self.clock(),
+            "stories": [{
+                "issue": story["number"],
+                "title": story.get("title") or "",
+                "state": story.get("state") or "",
+                "labels": sorted(label_names(story)),
+            } for story in stories or []
+                if isinstance(story, dict) and isinstance(story.get("number"), int)],
+        })
+        kept.sort(key=lambda row: row["issue"])
+        self.store.set_meta(key, json.dumps({"epics": kept}, ensure_ascii=False))
+        self._board_seen.add(epic["number"])
+
+    def refresh_remembered_epics(self):
+        """Re-read epics this pass did not open, a few at a time, so finished ones stay current."""
+        if not self.cfg.bmad:
+            return
+        key = f"board:{self.cfg.repo}"
+        try:
+            data = json.loads(self.store.get_meta(key) or "{}")
+        except ValueError:
+            data = {}
+        rows = data.get("epics") if isinstance(data, dict) else []
+        if not isinstance(rows, list):
+            rows = []
+        seen = self._board_seen
+        now = self.clock()
+        known = {}
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("issue"), int):
+                known[row["issue"]] = float(row.get("seen_at") or 0)
+        for kind in ("epic_title:", "epic_note:"):
+            prefix = f"{kind}{self.cfg.repo}#"
+            for meta_key, value in self.store.meta_with_prefix(kind).items():
+                if kind == "epic_note:" and not value:
+                    continue
+                if not meta_key.startswith(prefix):
+                    continue
+                num = meta_key[len(prefix):]
+                if num.isdecimal():
+                    known.setdefault(int(num), 0)
+        due = sorted(n for n, seen_at in known.items()
+                     if n not in seen and now - seen_at >= BOARD_EVERY)
+        for n in due[:BOARD_PER_TICK]:
+            try:
+                epic = self.gh.issue(n)
+                if not isinstance(epic, dict) or not isinstance(epic.get("number"), int):
+                    continue
+                self.remember_board(epic, self.gh.sub_issues(n) or [])
+            except Exception as e:
+                print(f"board: epic #{n} not read, will retry: {e!r}", flush=True)
+
     def epic_note(self, n, text, title=""):
         """Comment on the epic when its situation changes; True if it did.
 
@@ -533,8 +644,10 @@ class Engine:
         except LaunchError:
             return False  # its provider is paused: the issue waits
         now = self.clock()
-        self.store.create_run(now, repo=self.cfg.repo, issue=n, title=title, provider=name, state="building",
-                              attempt=attempt, external_id=launch.external_id, url=launch.url)
+        run_id = self.store.create_run(
+            now, repo=self.cfg.repo, issue=n, title=title, provider=name, state="building",
+            attempt=attempt, external_id=launch.external_id, url=launch.url)
+        self.record_session(run_id, n, name, "build", launch)
         self._safe(self.gh.add_label, n, self.cfg.label_building)
         self._safe(self.gh.remove_label, n, self.cfg.label_trigger)
         self._safe(self.gh.remove_label, n, self.cfg.label_needs_human)
@@ -713,7 +826,7 @@ class Engine:
         if run["followup_key"] == key or not hasattr(provider, "follow_up"):
             return
         try:
-            provider.follow_up(run["external_id"], text)
+            result = provider.follow_up(run["external_id"], text)
         except Busy:
             return  # still on an earlier run; try again next tick
         except Refused as e:  # e.g. the agent was deleted: asking again will not help
@@ -723,9 +836,14 @@ class Engine:
         except LaunchError as e:
             print(f"#{run['issue']}: follow-up failed, will retry: {e}", flush=True)
             return
+        where = ""
+        if isinstance(result, Launch):
+            self.record_session(run["id"], run["issue"], run["provider"], "follow_up", result)
+            if result.url.startswith("http"):
+                where = " " + result.url
         self.store.update_run(run["id"], self.clock(), followup_key=key)
         what = "CI failure" if key.startswith("ci:") else "review findings"
-        self.log(run["issue"], f"sent the {what} to the {run['provider']} agent")
+        self.log(run["issue"], f"sent the {what} to the {run['provider']} agent{where}")
 
     def request_review(self, run, sha, *, counts=True):
         """Start a review of `sha`. A timed-out review is replaced in place (`counts=False`)."""
@@ -750,6 +868,7 @@ class Engine:
                               review_provider=name, review_url=launch.url,
                               review_at=self.clock(), review_rounds=rounds,
                               note=f"review {rounds} in progress ({name})")
+        self.record_session(run["id"], n, name, "review", launch)
         self.log(n, f"review {rounds} of {sha[:7]} started with {name} {launch.url}")
 
     def merge(self, run, sha):
@@ -781,3 +900,213 @@ class Engine:
         self.log(n, f"PR #{run['pr']} merged")
         if self.cfg.notify_on_merge:
             self.notify(f"#{n} merged (PR #{run['pr']}, built by {run['provider']})")
+
+    # ---- what each session cost --------------------------------------------
+
+    def refresh_subscription(self):
+        """Read the Claude plan bars, at most once every ten minutes."""
+        reader = getattr(self, "subscription_reader", None)
+        if reader is None:
+            return
+        previous = self._subscription_stored()
+        if previous and self.clock() - (previous.get("fetched_at") or 0) < SUBSCRIPTION_EVERY:
+            return
+        report = reader()
+        if not isinstance(report, dict):
+            return
+        if report.get("keep") and previous:
+            report = {**previous, "error": report.get("error") or previous.get("error") or ""}
+        report.pop("keep", None)
+        report["fetched_at"] = self.clock()
+        self.store.set_meta("subscription_usage", json.dumps(report))
+
+    def _subscription_stored(self):
+        raw = self.store.get_meta("subscription_usage")
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
+
+    def record_session(self, run_id, issue, provider, role, launch):
+        """Remember a session the harness just started, before its cost is known."""
+        if launch is None or not launch.external_id:
+            return
+        url = launch.url or ""
+        if provider == "cursor" and not url.startswith("http"):
+            url = f"https://cursor.com/agents/{launch.external_id}"
+        model = _launched_model(self.cfg.providers.get(provider))
+        self.store.ensure_cost(
+            self.clock(), provider=provider, external_id=launch.external_id,
+            part_id=launch.part_id or "", run_id=run_id, repo=self.cfg.repo, issue=issue,
+            role=role, url=url, model=model,
+            status="unreported" if provider == "claude" else "pending",
+            note=CLAUDE_UNREPORTED if provider == "claude" else "")
+
+    def backfill_costs(self):
+        """One line for every session a past event already named.
+
+        Follow-ups sent before their session id was logged have nothing to recover.
+        A line recorded since then is left alone.
+        """
+        for event in self.store.linked_events(self.cfg.repo):
+            found = sessions_in_message(event["message"])
+            if not found:
+                continue
+            role, provider, url = found
+            external_id = external_id_from_url(provider, url)
+            if not external_id:
+                continue
+            run = self.store.last_run(self.cfg.repo, event["issue"]) if event["issue"] else None
+            self.store.ensure_cost(
+                self.clock(), provider=provider, external_id=external_id, part_id="",
+                run_id=run["id"] if run else None,
+                repo=self.cfg.repo, issue=event["issue"], role=role, url=url,
+                status="unreported" if provider == "claude" else "pending",
+                note=CLAUDE_UNREPORTED if provider == "claude" else "")
+
+    def refresh_costs(self):
+        """Fill in dollar amounts for sessions whose provider will report them."""
+        now = self.clock()
+        self._fill_cursor_models(now)
+        groups = {}
+        for row in self.store.costs():
+            groups.setdefault((row["provider"], row["external_id"]), []).append(row)
+        due = []
+        for key, rows in groups.items():
+            if key[0] not in ("cursor", "local"):
+                continue
+            action, stale = self._cost_action(rows, now)
+            if stale:
+                self._cost_give_up(stale, now)
+            if action == "price":
+                due.append((key, rows))
+        due.sort(key=lambda item: self._cost_rank(item[1]))
+        for (provider, _external_id), rows in due[:COST_READS_PER_TICK]:
+            try:
+                if provider == "cursor":
+                    self._price_cursor(rows, now)
+                else:
+                    self._price_local(rows, now)
+            except Exception as e:
+                print(f"costs: {provider} {_external_id}: {e!r}", flush=True)
+
+    def _cost_action(self, rows, now):
+        """('price'|'skip', pending rows that have waited long enough to give up on)."""
+        pending = [row for row in rows if row["status"] == "pending"]
+        fresh = [row for row in pending if now - (row["created_at"] or 0) < COST_PENDING_FOR]
+        stale = [row for row in pending if row not in fresh]
+        open_line = any(row["status"] in ("pending", "known") for row in rows)
+        active = any(row["run_state"] in ("building", "pr_open") for row in rows)
+        settling = any(
+            row["status"] == "known" and row["run_updated"]
+            and now - row["run_updated"] < COST_SETTLE_FOR for row in rows)
+        return ("price" if open_line and (fresh or active or settling) else "skip"), stale
+
+    def _cost_rank(self, rows):
+        active = any(row["run_state"] in ("building", "pr_open") for row in rows)
+        pending = any(row["status"] == "pending" for row in rows)
+        return (0 if active else 1, 0 if pending else 1, min(row["created_at"] or 0 for row in rows))
+
+    def _cost_give_up(self, rows, now):
+        for row in rows:
+            self.store.upsert_cost(
+                now, provider=row["provider"], external_id=row["external_id"],
+                part_id=row["part_id"], status="unreported",
+                note="No cost was reported for this session.")
+
+    def label_past_claude_models(self, now):
+        """Name Claude sessions saved before the routine's model was written down.
+
+        Applied once. A session started after that keeps the model recorded at launch,
+        and a later change of `previous_model` does not rewrite it.
+        """
+        past = (self.cfg.providers.get("claude") or {}).get("previous_model") or ""
+        if not past or self.store.get_meta("claude_previous_model"):
+            return
+        for row in self.store.costs():
+            if row["provider"] == "claude" and row["status"] != "agent" and not row["model"]:
+                self.store.upsert_cost(
+                    now, provider=row["provider"], external_id=row["external_id"],
+                    part_id=row["part_id"], model=past)
+        self.store.set_meta("claude_previous_model", past)
+
+    def _fill_cursor_models(self, now):
+        """Cursor's usage API does not name the model, so keep the one this harness launched."""
+        model = (self.cfg.providers.get("cursor") or {}).get("model") or ""
+        if not model:
+            return
+        for row in self.store.costs():
+            if row["provider"] == "cursor" and row["status"] != "agent" and not row["model"]:
+                self.store.upsert_cost(
+                    now, provider=row["provider"], external_id=row["external_id"],
+                    part_id=row["part_id"], model=model)
+
+    def _price_cursor(self, rows, now):
+        provider = self.providers.get("cursor")
+        if provider is None or not hasattr(provider, "usage"):
+            return
+        parent = next((row for row in rows if row["part_id"] == ""), rows[0])
+        try:
+            payload = provider.usage(parent["external_id"])
+        except LaunchError as e:
+            self._cost_read_failed(rows, now, e)
+            return
+        lines = cursor_lines(payload)
+        if not lines:
+            return
+        if len(lines) == 1 and not lines[0]["part_id"]:
+            self._write_cost(parent, lines[0], parent["role"], now)
+            return
+        known = {row["part_id"]: row["role"] for row in rows if row["part_id"]}
+        roles = assign_roles(parent["role"] if parent["part_id"] == "" else rows[0]["role"],
+                             known, [line["part_id"] for line in lines])
+        by_part = {row["part_id"]: row for row in rows}
+        for line in lines:
+            self._write_cost(by_part.get(line["part_id"], parent), line, roles[line["part_id"]], now)
+        if any(line["part_id"] for line in lines):
+            # The empty part is the agent itself, not a charge of its own.
+            self.store.upsert_cost(
+                now, provider=parent["provider"], external_id=parent["external_id"], part_id="",
+                role=parent["role"] if parent["part_id"] == "" else "build",
+                status="agent", charged_usd=None, list_usd=None, note="")
+
+    def _price_local(self, rows, now):
+        parent = next((row for row in rows if row["part_id"] == ""), rows[0])
+        workdir = (self.cfg.providers.get("local") or {}).get("workdir")
+        text = read_run_log(parent["url"], workdir)
+        parsed = local_log_cost(text) if text else None
+        if not parsed:
+            return
+        self._write_cost(parent, parsed, parent["role"], now)
+
+    def _write_cost(self, row, line, role, now):
+        fields = {
+            "run_id": row["run_id"], "repo": row["repo"] or self.cfg.repo, "issue": row["issue"],
+            "role": role, "url": row["url"], "status": line["status"], "basis": line.get("basis", ""),
+            "charged_usd": line.get("charged_usd"), "list_usd": line.get("list_usd"),
+            "note": line.get("note") or "",
+        }
+        if line.get("model"):
+            fields["model"] = line["model"]
+        if line.get("detail"):
+            fields["detail"] = line["detail"]
+        for key in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens",
+                    "reasoning_tokens"):
+            if key in line:
+                fields[key] = line[key]
+        self.store.upsert_cost(now, provider=row["provider"], external_id=row["external_id"],
+                               part_id=line.get("part_id", row["part_id"]), **fields)
+
+    def _cost_read_failed(self, rows, now, error):
+        message = str(error)[:200]
+        lost = message.startswith(("HTTP 404", "HTTP 403"))
+        for row in rows:
+            if row["status"] in ("known", "agent"):
+                continue
+            self.store.upsert_cost(
+                now, provider=row["provider"], external_id=row["external_id"],
+                part_id=row["part_id"],
+                status="unreported" if lost else row["status"], note=message)

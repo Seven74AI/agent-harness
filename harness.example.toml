@@ -63,6 +63,12 @@ instructions = """
 # not set its own. Select all those repos in the task.
 routine_id = "trig_..."
 token_env = "CLAUDE_ROUTINE_TOKEN"
+# The fire call cannot set the model; it is chosen on the scheduled task. Record that
+# choice here so the board can show it. previous_model is applied once to sessions
+# that were saved before `model` was set, then left alone.
+# model = "Opus 5.5"
+# effort = "medium"
+# previous_model = "Fable 5.2"
 
 [providers.cursor]
 api_key_env = "CURSOR_API_KEY"
