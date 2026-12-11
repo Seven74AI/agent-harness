@@ -255,8 +255,18 @@ plain-text POST to `[notify].url`, which works with ntfy.
 
 `python3 -m harness -c harness.toml web` serves a dashboard: dispatcher
 health, builds in flight with their stage (build, CI, review, merge) and links
-to the agent session and pull request, recent results, a per-provider
+to the agent session and pull request, a queue, recent results, a per-provider
 comparison, and the event log. It refreshes every 10 seconds.
+
+The queue is read from the dispatcher's database. An epic the dispatcher is
+holding shows with its title and the issue it is waiting on. A story parked for
+a person shows on that epic as `hitl` or `needs-human`. A story the dispatcher
+skipped because another open issue blocks it shows on its own row, with that
+issue and, when it has one, its epic. A later epic waits until every story of
+the blocking epic is closed. The blocking epic can stay open for its
+retrospective. Titles are saved when a pass reaches the epic, including when the
+wait text is unchanged, so no extra comment is posted. Until that pass, the row
+shows the issue number.
 
 Local runs (`runner:vps`) have no session page, so their card links to an
 **Agent log** page instead. It shows the agent's messages, the commands it ran

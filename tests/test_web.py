@@ -46,6 +46,45 @@ def test_snapshot_reports_health_stages_and_links(tmp_path):
                                "reason": "could not start a review (HTTP 401)"}]
 
 
+def test_queue_lists_waiting_epics_and_blocked_stories(tmp_path):
+    now = time.time()
+    cfg, store = seeded(tmp_path, now)
+    store.set_meta("last_tick", now)
+    store.set_meta(
+        "epic_note:o/r#5",
+        "⏸️ Waiting on #1. This epic's stories start once those issues have finished building.")
+    store.set_meta("epic_title:o/r#5", "Karaoke editor")
+    store.set_meta(
+        "epic_note:o/r#8",
+        "⏸️ Waiting on a person for: #4 (`hitl`), #6 (`needs-human`). "
+        "The other stories carry on where they do not depend on these.")
+    store.set_meta("epic_title:o/r#8", "Music videos")
+    store.set_meta("epic_note:o/r#9", "✅ All 2 stories of this epic are merged.")
+    store.set_meta("epic_title:o/r#9", "Done epic")
+    store.set_meta("epic_note:o/r#1", "")
+    store.set_meta("story_waits:o/r", json.dumps([{
+        "issue": 7, "title": "Curators <b>", "epic": 8,
+        "epic_title": "Music videos", "waiting_on": [1, 2],
+    }]))
+    store.set_meta("story_waits:other/repo", "not json")
+
+    queue = web.snapshot(cfg.db_path, [cfg], now)["queue"]
+    assert [(item["kind"], item["issue"]) for item in queue] == [("epic", 5), ("story", 7), ("epic", 8)]
+    epic, story, person = queue
+    assert epic["title"] == "Karaoke editor"
+    assert epic["issue_url"] == "https://github.com/o/r/issues/5"
+    assert [w["issue"] for w in epic["waiting_on"]] == [1]
+    assert epic["waiting_on"][0]["url"] == "https://github.com/o/r/issues/1"
+    assert epic["waiting_on_person"] == []
+    assert story["title"] == "Curators <b>"
+    assert story["epic"] == 8 and story["epic_title"] == "Music videos"
+    assert story["epic_url"] == "https://github.com/o/r/issues/8"
+    assert [w["issue"] for w in story["waiting_on"]] == [1, 2]
+    assert [(p["issue"], p["label"]) for p in person["waiting_on_person"]] == [(4, "hitl"), (6, "needs-human")]
+    assert person["waiting_on_person"][0]["url"] == "https://github.com/o/r/issues/4"
+    assert person["waiting_on"] == []
+
+
 def test_stage_mapping():
     def at(state, note=""):
         return web.stage({"state": state, "note": note})
