@@ -85,6 +85,14 @@ def test_queue_lists_waiting_epics_and_blocked_stories(tmp_path):
     assert person["waiting_on"] == []
 
 
+def test_queue_wait_links_are_not_stringified():
+    """A nested array handed to el() used to become the anchor's URL."""
+    html = open(os.path.join(os.path.dirname(__file__), "..", "harness", "dashboard.html"),
+                encoding="utf-8").read()
+    assert "children.flat(Infinity)" in html
+    assert "item.waiting_on.map" not in html
+
+
 def test_stage_mapping():
     def at(state, note=""):
         return web.stage({"state": state, "note": note})
