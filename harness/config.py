@@ -18,6 +18,7 @@ class Config:
     pr_timeout_minutes: int = 720       # PR opened -> merged
     checks_timeout_minutes: int = 60    # first "no checks" observation -> park (CI never started)
     review_timeout_minutes: int = 60    # review launched -> verdict posted
+    followup_quiet_minutes: int = 15    # no session status: branch quiet this long -> follow-up
     max_review_rounds: int = 3
     pause_minutes: int = 15             # queue pause after a provider outage
     base_branch: str = "main"

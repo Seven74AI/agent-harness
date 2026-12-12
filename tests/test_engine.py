@@ -6,7 +6,7 @@ import pytest
 from harness.config import Config
 from harness.engine import Engine, blockers
 from harness.github import VERDICT_RE, GitHubError, closing_re
-from harness.providers import Launch, LaunchError
+from harness.providers import Busy, Launch, LaunchError, Refused
 from harness.store import Store
 
 
@@ -128,6 +128,8 @@ class FakeProvider:
     def __init__(self, name):
         self.name, self.launches, self.error, self.dead = name, [], None, False
         self.refuse = None     # message: refuse this request (HTTP 400) without an outage
+        self.status = {}       # session id -> what exited() answers (None: cannot say)
+        self.pr_open = lambda external_id: False    # set by the Harness
 
     def launch(self, prompt, pr=None):
         if self.refuse:
@@ -139,20 +141,30 @@ class FakeProvider:
         return Launch(f"{self.name}-{len(self.launches)}", f"https://example.test/{self.name}")
 
     def exited(self, external_id):
-        return self.dead
+        """A build session is at work until its issue has a pull request, unless a test
+        says otherwise in `status` (or `dead`: every session has exited)."""
+        if external_id in self.status:
+            return self.status[external_id]
+        return self.dead or self.pr_open(external_id)
 
 
 class FollowingProvider(FakeProvider):
     """Like the Cursor agent: stops after its run, so it is sent follow-ups."""
 
+    one_run_at_a_time = True
+
     def __init__(self, name):
         super().__init__(name)
         self.followups, self.busy, self.pr_number = [], False, None
+        self.fail = None       # message: the follow-up call fails (an outage)
 
     def follow_up(self, external_id, text):
         if self.busy:
-            from harness.providers import Busy
             raise Busy("HTTP 409: agent_busy")
+        if self.refuse:
+            raise Refused(self.refuse)
+        if self.fail:
+            raise LaunchError(self.fail)
         self.followups.append((external_id, text))
 
     def find_pr(self, external_id):
@@ -193,7 +205,17 @@ class Harness:
 
     def tick(self, minutes=0):
         self.now += minutes * 60
+        for name, provider in self.providers.items():
+            if isinstance(provider, FakeProvider):
+                provider.pr_open = lambda external_id, name=name: self.pr_open(name, external_id)
         self.engine.tick()
+
+    def pr_open(self, provider, external_id):
+        """Whether the issue this session builds has a pull request: its work is done."""
+        row = self.store.db.execute(
+            "SELECT issue FROM runs WHERE repo = ? AND provider = ? AND external_id = ? "
+            "ORDER BY id DESC LIMIT 1", (self.cfg.repo, provider, external_id)).fetchone()
+        return bool(row) and any(p["issue"] == row["issue"] for p in self.gh.prs.values())
 
     def last(self, issue):
         return self.store.last_run("o/r", issue)
@@ -393,10 +415,50 @@ def test_local_label_routes_to_the_vps_and_detects_exit(h):
     h.tick()
     assert h.last(1)["provider"] == "local"
     h.local.dead = True
-    h.tick()                                # attempt 1 fails, attempt 2 starts
+    h.tick()                                # seen exited: its PR may still appear
+    assert h.state(1) == "building" and h.last(1)["attempt"] == 1
+    h.tick(minutes=5)                       # attempt 1 fails, attempt 2 starts
+    assert h.last(1)["attempt"] == 2
     h.tick()
+    h.tick(minutes=5)
     assert h.state(1) == "needs_human"
     assert "exited without opening" in h.last(1)["error"]
+
+
+def test_a_pull_request_that_appears_after_the_exit_is_not_a_failed_build(h):
+    h.gh.add_issue(1, labels=("ready-for-agent", "runner:vps"))
+    h.tick()
+    h.local.dead = True
+    h.tick(); h.tick(minutes=4)
+    assert h.state(1) == "building" and h.last(1)["exited_at"] is not None
+    h.gh.open_pr(10, 1)                     # opened as the session's last act
+    h.tick(minutes=4)
+    assert h.state(1) == "pr_open" and h.last(1)["attempt"] == 1
+
+
+def test_a_session_that_comes_back_to_work_restarts_the_exit_grace(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.claude.status["claude-1"] = True      # the worker went away...
+    h.tick(); h.tick(minutes=4)
+    h.claude.status["claude-1"] = False     # ...and came back
+    h.tick(minutes=4)
+    assert h.state(1) == "building" and h.last(1)["exited_at"] is None
+    h.claude.status["claude-1"] = True
+    h.tick(minutes=4)                       # the grace period starts over
+    assert h.state(1) == "building" and h.last(1)["attempt"] == 1
+    h.tick(minutes=5)
+    assert h.last(1)["attempt"] == 2
+
+
+def test_a_provider_that_cannot_say_leaves_the_build_to_its_timeout(h):
+    h.gh.add_issue(1)
+    h.tick()
+    h.claude.status["claude-1"] = None
+    h.tick(minutes=60); h.tick(minutes=60)
+    assert h.state(1) == "building" and h.last(1)["attempt"] == 1
+    h.tick(minutes=61)
+    assert h.last(1)["attempt"] == 2 and "no pull request after" in h.store.run(1)["error"]
 
 
 def test_weights_and_forced_label(h):
@@ -659,7 +721,8 @@ def test_old_database_gains_the_followup_column(tmp_path):
                "provider TEXT, state TEXT, launched_at REAL, updated_at REAL)")
     db.commit(); db.close()
     store = Store(str(path))
-    assert "followup_key" in {r["name"] for r in store.db.execute("PRAGMA table_info(runs)")}
+    assert {"followup_key", "followup_sessions", "followup_at", "head_sha", "head_at",
+            "exited_at"} <= {r["name"] for r in store.db.execute("PRAGMA table_info(runs)")}
 
 
 # ---- running failed CI once more before telling the agent ----------------------------
@@ -1123,17 +1186,6 @@ def test_build_refusal_pauses_the_provider_instead_of_parking(h):
     assert len(h.claude.launches) == 0
 
 
-def test_refused_follow_up_is_not_repeated(h):
-    cursor_build(h)
-    h.gh.open_pr(10, 1, checks="failed")
-    def refuse(*_):
-        from harness.providers import Refused
-        raise Refused("HTTP 404: agent deleted")
-    h.cursor.follow_up = refuse
-    h.tick(); h.tick(); h.tick()
-    assert h.last(1)["followup_key"] == "ci:aaa1111"
-
-
 def test_lift_pauses(tmp_path):
     store = Store(":memory:")
     store.set_meta("paused_until:claude", 9e9)
@@ -1153,7 +1205,13 @@ class ClaudeFollowingProvider(FakeProvider):
         self.followups = []
 
     def follow_up(self, external_id, text):
+        """As in production: a fresh session, at work until a test says it has exited."""
+        if self.refuse:
+            raise Refused(self.refuse)
         self.followups.append((external_id, text))
+        session = f"{self.name}-f{len(self.followups)}"
+        self.status.setdefault(session, False)
+        return Launch(session, f"https://example.test/{session}")
 
 
 def test_no_checks_reported_parks_after_checks_timeout(tmp_path):
@@ -1299,20 +1357,30 @@ def test_conflict_reaches_the_real_claude_and_cursor_providers(tmp_path, monkeyp
     calls, sessions = [], iter(range(1, 99))
 
     def post(url, headers, payload=None, method="POST"):
-        if method == "POST":                            # Cursor usage polling is a GET
+        if method == "POST":                            # status and usage are read with GET
             calls.append((url, payload))
         if "routines" in url:                           # every fire is a new session
             return {"claude_code_session_id": f"sess-{next(sessions)}"}
+        if "/v1/sessions/" in url:                      # the build session has ended
+            return {"session_status": "idle", "connection_status": "disconnected",
+                    "status_bucket": "review_ready"}
+        if url.endswith("/v1/agents/bc-1"):
+            return {"id": "bc-1", "status": "IDLE", "latestRunId": "run-1"}
+        if url.endswith("/runs/run-1"):
+            return {"id": "run-1", "status": "FINISHED"}
         return {"agent": {"id": "bc-1"}, "run": {"id": "run-2"}}
 
     monkeypatch.setenv("CT", "t")
     monkeypatch.setenv("CK", "k")
     monkeypatch.setattr(providers, "_post_json", post)
+    sign_in = tmp_path / "credentials.json"
+    sign_in.write_text(json.dumps({"claudeAiOauth": {"accessToken": "oauth"}}))
     for name, labels, target in (
             ("claude", ("ready-for-agent",), "/routines/trig_1/fire"),
             ("cursor", ("ready-for-agent", "agent:cursor"), "/v1/agents/bc-1/runs")):
         h = Harness(tmp_path)
-        h.providers["claude"] = providers.ClaudeCloud(h.cfg, {"routine_id": "trig_1", "token_env": "CT"})
+        h.providers["claude"] = providers.ClaudeCloud(h.cfg, {
+            "routine_id": "trig_1", "token_env": "CT", "credentials_file": str(sign_in)})
         h.providers["cursor"] = providers.CursorCloud(h.cfg, {"api_key_env": "CK"})
         h.gh.add_issue(1, labels=labels)
         h.tick()
@@ -1350,10 +1418,7 @@ def test_conflict_parks_when_the_agent_refuses_the_follow_up(h):
     cursor_build(h)
     h.gh.open_pr(10, 1)
     h.gh.conflict(10)
-    def refuse(*_):
-        from harness.providers import Refused
-        raise Refused("HTTP 404: agent deleted")
-    h.cursor.follow_up = refuse
+    h.cursor.refuse = "HTTP 404: agent deleted"
     h.tick(); h.tick()
     assert h.state(1) == "needs_human"
     assert "merge conflicts" in h.last(1)["error"] and "refused" in h.last(1)["error"]
@@ -1571,6 +1636,7 @@ def test_a_claude_follow_up_is_recorded_without_a_price(h):
     h.tick(); h.tick()
     h.approve(10, "request_changes")
     h.tick()
+    assert h.last(1)["followup_sessions"] == "cse_new"     # the run's second writer
     row = next(r for r in h.store.costs() if r["external_id"] == "cse_new")
     assert row["role"] == "follow_up" and row["status"] == "unreported"
     assert row["charged_usd"] is None and "subscription" in row["note"]
@@ -1625,3 +1691,306 @@ def test_a_local_run_records_the_estimate_from_its_log(h, tmp_path):
     assert row["status"] == "known" and row["basis"] == "estimate"
     assert row["charged_usd"] is None and row["list_usd"] == 0.5
     assert row["input_tokens"] == 10 and row["model"] == "claude-sonnet"
+
+
+# ---- follow-ups: refused, held back, and one writer per branch ------------------------
+
+FOLLOW_UP_NAMES = {"ci": "CI failure", "review": "review findings", "conflict": "merge conflict"}
+ALL_FOLLOW_UPS = [("cursor", "ci"), ("cursor", "review"), ("cursor", "conflict"),
+                  ("claude", "review"), ("claude", "conflict")]   # Claude follows CI itself
+
+
+def needs_follow_up(h, builder, kind):
+    """A `builder` pull request in the state that calls for a `kind` follow-up on this tick."""
+    if builder == "claude":
+        claude_build(h)
+    else:
+        cursor_build(h)
+    h.gh.open_pr(10, 1, checks="failed" if kind == "ci" else "passed")
+    h.tick()                                            # PR found
+    if kind == "review":
+        h.tick()                                        # review requested
+        h.approve(10, "request_changes")
+    if kind == "conflict":
+        h.gh.conflict(10)
+    return h.providers[builder]
+
+
+@pytest.mark.parametrize("builder, kind", ALL_FOLLOW_UPS)
+def test_each_kind_of_follow_up_is_sent_once_per_head(h, builder, kind):
+    agent = needs_follow_up(h, builder, kind)
+    h.tick(); h.tick(); h.tick()
+    assert len(agent.followups) == 1                    # an exited build session: sent, once
+    assert h.last(1)["followup_key"] == f"{kind}:aaa1111" and h.state(1) == "pr_open"
+    assert h.last(1)["followup_at"] is not None
+
+
+@pytest.mark.parametrize("builder, kind", ALL_FOLLOW_UPS)
+def test_a_refused_follow_up_parks_the_run_whatever_it_is_about(h, builder, kind):
+    agent = needs_follow_up(h, builder, kind)
+    note_before = h.last(1)["note"]
+    agent.refuse = "HTTP 404: agent_not_found"
+    h.tick()
+    run = h.last(1)
+    assert run["state"] == "needs_human"                # at once, not after pr_timeout
+    assert f"the {builder} agent refused the {FOLLOW_UP_NAMES[kind]} follow-up" in run["error"]
+    assert "PR #10" in run["error"] and "HTTP 404: agent_not_found" in run["error"]
+    assert run["note"] == note_before                   # no "waiting for the agent" over the park
+    assert "needs-human" in h.gh.issues[1]["labels"]
+    assert sum("Stopped" in body for _, body in h.gh.comments) == 1
+    assert any("refused" in n for n in h.notes)
+    h.tick(); h.tick(minutes=30)                        # parked: nothing is asked again
+    assert agent.followups == [] and sum("Stopped" in body for _, body in h.gh.comments) == 1
+
+
+@pytest.mark.parametrize("kind", ["ci", "review", "conflict"])
+def test_a_busy_agent_is_asked_again_whatever_the_follow_up_is_about(h, kind):
+    needs_follow_up(h, "cursor", kind)
+    h.cursor.busy = True                                # HTTP 409 agent_busy
+    h.tick(); h.tick(minutes=5)
+    assert h.cursor.followups == [] and h.state(1) == "pr_open"
+    assert h.last(1)["followup_key"] == ""              # not marked as sent
+    assert "still busy with an earlier run" in h.last(1)["note"]
+    h.cursor.busy = False
+    h.tick(); h.tick(); h.tick()
+    assert len(h.cursor.followups) == 1                 # sent, and only once
+    assert "busy" not in h.last(1)["note"] and "waiting for the agent" in h.last(1)["note"]
+
+
+@pytest.mark.parametrize("kind", ["ci", "review", "conflict"])
+def test_an_outage_during_a_follow_up_is_retried_not_parked(h, kind):
+    needs_follow_up(h, "cursor", kind)
+    h.cursor.fail = "HTTP 503: unavailable"
+    h.tick(); h.tick()
+    assert h.cursor.followups == [] and h.state(1) == "pr_open"
+    assert "could not be reached" in h.last(1)["note"]
+    h.cursor.fail = None
+    h.tick(); h.tick()
+    assert len(h.cursor.followups) == 1
+
+
+def test_a_held_follow_up_names_the_cause_when_the_pr_times_out(h):
+    needs_follow_up(h, "cursor", "ci")
+    h.cursor.busy = True
+    h.tick()
+    h.tick(minutes=721)
+    assert h.state(1) == "needs_human"
+    assert "failing CI" in h.last(1)["error"] and "still busy" in h.last(1)["error"]
+
+
+@pytest.mark.parametrize("builder, kind", ALL_FOLLOW_UPS)
+def test_a_follow_up_waits_while_the_build_session_is_still_at_work(h, builder, kind):
+    agent = needs_follow_up(h, builder, kind)
+    agent.status[f"{builder}-1"] = False                # the build session has not exited
+    h.tick(); h.tick(minutes=30); h.tick(minutes=30)
+    assert agent.followups == [] and h.state(1) == "pr_open"    # no second writer
+    assert h.last(1)["followup_key"] == ""
+    assert f"an earlier {builder} session is still at work" in h.last(1)["note"]
+    agent.status[f"{builder}-1"] = True                 # it has: the follow-up goes out
+    h.tick(); h.tick(); h.tick()
+    assert len(agent.followups) == 1
+    assert "still at work" not in h.last(1)["note"]
+
+
+def test_a_cursor_agent_at_work_is_not_even_asked(h):
+    needs_follow_up(h, "cursor", "ci")
+    h.cursor.status["cursor-1"] = False
+    h.cursor.follow_up = lambda *_: pytest.fail("a follow-up was sent to a working agent")
+    h.tick(); h.tick()
+    assert h.state(1) == "pr_open"
+
+
+def test_a_fresh_follow_up_session_holds_the_next_one_until_it_exits(h):
+    needs_follow_up(h, "claude", "conflict")
+    h.tick(); h.tick()
+    assert len(h.claude.followups) == 1 and h.last(1)["followup_sessions"] == "claude-f1"
+    h.gh.prs[10]["sha"] = "bbb2222"                     # it pushed; the head still conflicts
+    h.tick(); h.tick(minutes=20)
+    assert len(h.claude.followups) == 1                 # claude-f1 is still writing
+    assert "still at work" in h.last(1)["note"]
+    h.claude.status["claude-f1"] = True
+    h.tick(); h.tick()
+    assert len(h.claude.followups) == 2                 # one per head that still conflicts
+    assert h.last(1)["followup_key"] == "conflict:bbb2222"
+    assert h.last(1)["followup_sessions"] == "claude-f1 claude-f2"
+
+
+def test_a_follow_up_of_another_kind_also_waits_for_the_session_at_work(h):
+    needs_follow_up(h, "claude", "review")
+    h.tick()
+    assert len(h.claude.followups) == 1                 # claude-f1 works on the findings
+    h.gh.conflict(10)                                   # main moves under it: same head
+    h.tick(); h.tick()
+    assert len(h.claude.followups) == 1 and "still at work" in h.last(1)["note"]
+    h.claude.status["claude-f1"] = True
+    h.tick()
+    assert len(h.claude.followups) == 2 and "merge conflicts" in h.claude.followups[1][1]
+
+
+def test_a_build_session_that_came_back_to_work_holds_the_follow_up(h):
+    needs_follow_up(h, "claude", "conflict")
+    h.tick()
+    h.claude.status.update({"claude-f1": True, "claude-1": False})  # woken by its pull request
+    h.gh.prs[10]["sha"] = "bbb2222"
+    h.tick(); h.tick()
+    assert len(h.claude.followups) == 1
+    h.claude.status["claude-1"] = True
+    h.tick()
+    assert len(h.claude.followups) == 2
+
+
+def test_without_a_session_status_the_branch_must_be_quiet_first(h):
+    needs_follow_up(h, "claude", "conflict")            # the head was first seen just now
+    h.claude.status["claude-1"] = None                  # e.g. the Claude sign-in has expired
+    h.tick(); h.tick(minutes=10)
+    assert h.claude.followups == [] and "must stay quiet for 15 min" in h.last(1)["note"]
+    h.gh.prs[10]["sha"] = "bbb2222"                     # a push: somebody is still writing
+    h.tick(minutes=1)
+    h.tick(minutes=10)
+    assert h.claude.followups == []                     # 10 min since that push was seen
+    h.tick(minutes=5)
+    assert len(h.claude.followups) == 1 and h.last(1)["followup_key"] == "conflict:bbb2222"
+    h.claude.status["claude-f1"] = None
+    h.gh.prs[10]["sha"] = "ccc3333"                     # the follow-up session pushed
+    h.tick(minutes=14)                                  # seen now; the fire was 14 min ago
+    h.tick(minutes=14)
+    assert len(h.claude.followups) == 1
+    h.tick(minutes=2)
+    assert len(h.claude.followups) == 2
+
+
+def test_the_quiet_period_is_configurable(tmp_path):
+    h = Harness(tmp_path, followup_quiet_minutes=3)
+    needs_follow_up(h, "claude", "conflict")
+    h.claude.status["claude-1"] = None
+    h.tick()                                            # the head is first seen here
+    h.tick(minutes=2)
+    assert h.claude.followups == []
+    h.tick(minutes=2)
+    assert len(h.claude.followups) == 1
+
+
+def test_a_cursor_agent_that_cannot_be_read_is_asked_at_once(h):
+    needs_follow_up(h, "cursor", "ci")
+    h.cursor.status["cursor-1"] = None                  # the status call failed
+    h.tick()
+    assert len(h.cursor.followups) == 1                 # the API's own 409 keeps one run at a time
+
+
+# ---- session status as the providers report it ---------------------------------------
+
+def claude_cloud(tmp_path, **settings):
+    from harness import providers
+    sign_in = tmp_path / "credentials.json"
+    sign_in.write_text(json.dumps({"claudeAiOauth": {"accessToken": "oauth-token"}}))
+    cfg = Config(repo="o/r", state_dir="/tmp/x")
+    return providers.ClaudeCloud(cfg, {"routine_id": "trig_1", "token_env": "CT",
+                                       "credentials_file": str(sign_in), **settings})
+
+
+@pytest.mark.parametrize("reply, exited", [
+    # as read from live sessions: a build in progress reports `idle` between turns...
+    ({"session_status": "idle", "connection_status": "connected", "status_bucket": "working"}, False),
+    ({"session_status": "running", "connection_status": "connected", "status_bucket": "working"}, False),
+    # ...and a finished one stays connected for a while
+    ({"session_status": "idle", "connection_status": "connected", "status_bucket": "review_ready"}, True),
+    ({"session_status": "idle", "connection_status": "disconnected",
+      "status_bucket": "review_ready"}, True),
+    ({"session_status": "requires_action", "status_bucket": "review_ready"}, False),
+    ({"session_status": "archived", "connection_status": "disconnected"}, True),
+    ({"session_status": "idle", "connection_status": "disconnected"}, None),    # no bucket
+    ({"session_status": "idle", "status_bucket": "something_new"}, None),
+    ({"session_status": "paused", "status_bucket": "review_ready"}, None),
+    ({}, None),
+    (["unexpected"], None),
+])
+def test_claude_session_status_is_read_only_when_unambiguous(tmp_path, monkeypatch, reply, exited):
+    from harness import providers
+    seen = []
+    monkeypatch.setattr(providers, "_post_json",
+                        lambda url, headers, payload=None, method="POST":
+                        seen.append((method, url, headers)) or reply)
+    assert claude_cloud(tmp_path).exited("cse_1") is exited
+    method, url, headers = seen[0]
+    assert (method, url) == ("GET", "https://api.anthropic.com/v1/sessions/cse_1")
+    assert headers["Authorization"] == "Bearer oauth-token"     # the sign-in, not the routine token
+    assert headers["anthropic-beta"] == "ccr-byoc-2025-07-29"
+
+
+def test_claude_session_status_is_unknown_without_a_way_to_read_it(tmp_path, monkeypatch):
+    from harness import providers
+
+    def unreachable(url, headers, payload=None, method="POST"):
+        raise Refused("HTTP 404: not found") if "missing" in url else LaunchError("HTTP 401: expired")
+
+    monkeypatch.setattr(providers, "_post_json", unreachable)
+    cloud = claude_cloud(tmp_path)
+    assert cloud.exited("cse_1") is None                # sign-in expired
+    assert cloud.exited("cse_missing") is None          # not visible to this sign-in
+    monkeypatch.setattr(providers, "_post_json", lambda *a, **k: pytest.fail("status was asked"))
+    assert cloud.exited("") is None
+    assert claude_cloud(tmp_path, session_status=False).exited("cse_1") is None
+    assert claude_cloud(tmp_path, credentials_file=str(tmp_path / "none")).exited("cse_1") is None
+
+
+@pytest.mark.parametrize("agent, run, exited", [
+    ("IDLE", "FINISHED", True), ("IDLE", "ERROR", True), ("IDLE", "CANCELLED", True),
+    ("IDLE", "EXPIRED", True), ("ARCHIVED", "RUNNING", True),
+    ("ACTIVE", "CREATING", False), ("ACTIVE", "RUNNING", False),
+    ("ACTIVE", "WAITING_FOR_BACKGROUND_WORK", False),
+    ("ACTIVE", "SOMETHING_NEW", None), ("ACTIVE", None, None),
+])
+def test_cursor_run_status_says_whether_the_agent_has_exited(monkeypatch, agent, run, exited):
+    from harness import providers
+    monkeypatch.setenv("CK", "k")
+    replies = {"/v1/agents/bc-1": {"id": "bc-1", "status": agent, "latestRunId": run and "run-2"},
+               "/v1/agents/bc-1/runs/run-2": {"id": "run-2", "status": run}}
+    monkeypatch.setattr(providers, "_post_json",
+                        lambda url, headers, payload=None, method="POST":
+                        replies[url.removeprefix("https://api.cursor.com")])
+    cfg = Config(repo="o/r", state_dir="/tmp/x")
+    assert providers.CursorCloud(cfg, {"api_key_env": "CK"}).exited("bc-1") is exited
+
+
+def http_error(code, body):
+    import io
+    import urllib.error
+    return urllib.error.HTTPError("https://api.test", code, "error", {}, io.BytesIO(body.encode()))
+
+
+def test_cursor_agent_that_is_gone_has_exited_and_refuses_follow_ups(monkeypatch):
+    from harness import providers
+    monkeypatch.setenv("CK", "k")
+    answers = {}
+
+    def urlopen(request, timeout=None):
+        raise answers[request.get_method()]
+
+    monkeypatch.setattr(providers.urllib.request, "urlopen", urlopen)
+    cursor = providers.CursorCloud(Config(repo="o/r", state_dir="/tmp/x"), {"api_key_env": "CK"})
+
+    answers["GET"] = http_error(404, '{"error":{"code":"agent_not_found","message":"Agent not found"}}')
+    assert cursor.exited("bc-1") is True                # deleted
+    answers["GET"] = http_error(404, '{"error":{"code":"run_not_found","message":"Run not found"}}')
+    assert cursor.exited("bc-1") is None                # the agent exists; its run is not readable
+    answers["GET"] = http_error(500, "oops")
+    assert cursor.exited("bc-1") is None                # an outage says nothing
+    answers["GET"] = http_error(401, "bad key")
+    assert cursor.exited("bc-1") is None
+
+    answers["POST"] = http_error(409, '{"error":{"code":"agent_busy","message":"A run is active"}}')
+    with pytest.raises(Busy) as busy:                   # still serialized by the API
+        cursor.follow_up("bc-1", "fix it")
+    assert not isinstance(busy.value, Refused) and busy.value.status == 409
+    answers["POST"] = http_error(409, '{"error":{"code":"agent_archived","message":"Archived"}}')
+    with pytest.raises(Refused):                        # archived: waiting will not help
+        cursor.follow_up("bc-1", "fix it")
+    answers["POST"] = http_error(404, '{"error":{"code":"agent_not_found","message":"Agent not found"}}')
+    with pytest.raises(Refused) as gone:
+        cursor.follow_up("bc-1", "fix it")
+    assert gone.value.status == 404
+    answers["POST"] = http_error(502, "bad gateway")
+    with pytest.raises(LaunchError) as outage:
+        cursor.follow_up("bc-1", "fix it")
+    assert not isinstance(outage.value, (Busy, Refused))
+

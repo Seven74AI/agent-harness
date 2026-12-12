@@ -11,6 +11,11 @@ ADDED_COLUMNS = [  # columns added after the first release, as (name, declaratio
     ("rerun_failed", "TEXT NOT NULL DEFAULT ''"),
     ("checks_none_at", "REAL"),
     ("checks_none_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("followup_sessions", "TEXT NOT NULL DEFAULT ''"),
+    ("followup_at", "REAL"),
+    ("head_sha", "TEXT NOT NULL DEFAULT ''"),
+    ("head_at", "REAL"),
+    ("exited_at", "REAL"),
 ]
 
 SCHEMA = """
@@ -42,7 +47,12 @@ CREATE TABLE IF NOT EXISTS runs (
     rerun_at REAL,
     rerun_failed TEXT NOT NULL DEFAULT '',  -- checks that failed before that re-run
     checks_none_at REAL,                    -- when CI first reported no checks at all
-    checks_none_sha TEXT NOT NULL DEFAULT ''  -- the head commit that timestamp belongs to
+    checks_none_sha TEXT NOT NULL DEFAULT '',  -- the head commit that timestamp belongs to
+    followup_sessions TEXT NOT NULL DEFAULT '', -- sessions started as follow-ups, space-separated
+    followup_at REAL,                       -- when the last follow-up was sent
+    head_sha TEXT NOT NULL DEFAULT '',      -- the PR's head commit as last seen
+    head_at REAL,                           -- when that head was first seen
+    exited_at REAL                          -- building: when the agent was first seen exited
 );
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY,
