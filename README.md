@@ -141,6 +141,11 @@ repo, the harness builds straight from that:
 - When every story is merged the harness comments on the epic, notifies you and removes
   its `ready-for-agent` label. It does not close the epic: BMad leaves that to you,
   after the closure check.
+- A finished epic gets one retrospective, posted as a comment, and is then marked
+  `needs-human` for you to close. An open epic whose stories are all closed gets this
+  even without `ready-for-agent`, the next time the harness re-reads it. A retrospective
+  that could not start is tried again on a later pass. One that posted nothing is tried
+  again until `max_attempts` sessions have run. A posted one is never run again.
 
 Setup, per repo:
 
