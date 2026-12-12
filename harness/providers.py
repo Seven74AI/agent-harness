@@ -81,6 +81,7 @@ class ClaudeCloud:
 
     def __init__(self, cfg, settings):
         self.settings = settings
+        self._status_logged = {}   # cause of a failed status read -> when it was last logged
 
     def launch(self, prompt, pr=None):
         routine = self.settings.get("routine_id")
@@ -135,17 +136,35 @@ class ClaudeCloud:
             return None
         token = signed_in_token(self.settings.get("credentials_file"))
         if not token:
-            return None
+            return self._status_unread("no sign-in", "Claude is not signed in on this machine")
         try:
             data = _post_json(
                 f"https://api.anthropic.com/v1/sessions/{external_id}",
                 {"Authorization": f"Bearer {token}", "anthropic-version": "2023-06-01",
                  "anthropic-beta": SESSION_BETA}, method="GET")
-        except LaunchError:
+        except LaunchError as e:
             # Also a 404: a sign-in on another account cannot see the session at all,
             # which says nothing about whether it is still working.
-            return None
+            return self._status_unread(f"HTTP {e.status}" if e.status else "unreachable",
+                                       str(e)[:200])
         return claude_session_exited(data)
+
+    STATUS_LOG_EVERY = 3600
+
+    def _status_unread(self, cause, why):
+        """Log that a session's status could not be read, and answer None.
+
+        Nothing else shows it: the answer is None, and follow-ups quietly wait for a
+        quiet branch instead. One line an hour per cause, not one per session and
+        pass. `why` is the provider's reply; the sign-in token is never in it.
+        """
+        now = time.monotonic()
+        last = self._status_logged.get(cause)
+        if last is None or now - last >= self.STATUS_LOG_EVERY:
+            self._status_logged[cause] = now
+            print(f"claude: session status not read, so follow-ups wait for a quiet branch "
+                  f"(followup_quiet_minutes): {why}", flush=True)
+        return None
 
 
 SESSION_BETA = "ccr-byoc-2025-07-29"
@@ -269,12 +288,16 @@ class CursorCloud:
         and `GET /v1/agents/{id}/runs/{runId}` reports `status`: CREATING, RUNNING or
         WAITING_FOR_BACKGROUND_WORK while the run is active, and FINISHED, ERROR,
         CANCELLED or EXPIRED once it has ended. An agent that was deleted (404
-        agent_not_found) or archived has exited too: nothing of it is running.
+        agent_not_found) or archived (agent_archived) has exited too: nothing of it
+        is running. Only those two error codes say so. Any other 404 (a wrong
+        `api_url`, a path the API has retired, run_not_found) is not an answer about
+        the agent, and taking it for "exited" would fail every Cursor build.
         """
         try:
             agent, run = self._latest_run(external_id)
         except LaunchError as e:
-            gone = e.status == 404 and "run_not_found" not in str(e)
+            text = str(e)
+            gone = (e.status == 404 and "agent_not_found" in text) or "agent_archived" in text
             return True if gone else None
         if agent.get("status") == "ARCHIVED" or run.get("status") in self.ENDED:
             return True

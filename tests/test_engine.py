@@ -718,11 +718,66 @@ def test_old_database_gains_the_followup_column(tmp_path):
     path = tmp_path / "old.db"
     db = sqlite3.connect(path)
     db.execute("CREATE TABLE runs (id INTEGER PRIMARY KEY, repo TEXT, issue INTEGER, "
-               "provider TEXT, state TEXT, launched_at REAL, updated_at REAL)")
+               "provider TEXT, state TEXT, external_id TEXT NOT NULL DEFAULT '', "
+               "launched_at REAL, updated_at REAL)")
     db.commit(); db.close()
     store = Store(str(path))
     assert {"followup_key", "followup_sessions", "followup_at", "head_sha", "head_at",
             "exited_at"} <= {r["name"] for r in store.db.execute("PRAGMA table_info(runs)")}
+
+
+def test_old_database_lists_the_follow_up_sessions_its_cost_lines_name(tmp_path):
+    path = str(tmp_path / "harness.db")
+    store = Store(path)
+    runs = {}
+    for key, provider, state, session in (
+            ("claude", "claude", "pr_open", "cse_build"), ("cursor", "cursor", "pr_open", "bc-1"),
+            ("merged", "claude", "merged", "cse_old"), ("plain", "claude", "building", "cse_plain")):
+        runs[key] = store.create_run(100, repo="o/r", issue=len(runs) + 1, provider=provider,
+                                     state=state, external_id=session)
+
+    def cost(run, provider, role, session, part=""):
+        store.ensure_cost(200, provider=provider, external_id=session, part_id=part,
+                          run_id=runs[run], repo="o/r", role=role)
+
+    cost("claude", "claude", "build", "cse_build")
+    cost("claude", "claude", "follow_up", "cse_f1")
+    cost("claude", "cursor", "review", "bc-review")         # a reviewer never writes to the branch
+    cost("claude", "claude", "follow_up", "cse_f2")
+    cost("cursor", "cursor", "follow_up", "bc-1", "run-2")  # a run of the build agent itself
+    cost("merged", "claude", "follow_up", "cse_f0")         # not in flight: nothing to gate
+    store.db.execute("ALTER TABLE runs DROP COLUMN followup_sessions")   # as the older version left it
+    store.db.commit(); store.db.close()
+
+    store = Store(path)
+    listed = {key: store.run(run_id)["followup_sessions"] for key, run_id in runs.items()}
+    assert listed == {"claude": "cse_f1 cse_f2", "cursor": "", "merged": "", "plain": ""}
+    assert store.run(runs["claude"])["updated_at"] == 100   # a repair, not a step of the run
+
+    cost("claude", "claude", "follow_up", "cse_f3")         # cost line written, list not: repaired
+    store.db.close()
+    store = Store(path)
+    assert store.run(runs["claude"])["followup_sessions"] == "cse_f1 cse_f2 cse_f3"
+    store.db.close()
+    assert Store(path).run(runs["claude"])["followup_sessions"] == "cse_f1 cse_f2 cse_f3"
+
+
+def test_a_follow_up_session_started_by_an_older_version_still_holds_the_next_one(tmp_path):
+    path = str(tmp_path / "harness.db")
+    h = Harness(tmp_path, store=Store(path))
+    needs_follow_up(h, "claude", "review")
+    h.tick()
+    assert len(h.claude.followups) == 1                 # claude-f1 works on the findings
+    h.store.db.execute("UPDATE runs SET followup_sessions = ''")    # the older version kept no list
+    h.store.db.commit()
+    h.store = h.engine.store = Store(path)              # the dispatcher restarts on this version
+    assert h.last(1)["followup_sessions"] == "claude-f1"
+    h.gh.conflict(10)                                   # main moves under the session at work
+    h.tick(); h.tick(minutes=45)
+    assert len(h.claude.followups) == 1 and "still at work" in h.last(1)["note"]
+    h.claude.status["claude-f1"] = True
+    h.tick()
+    assert len(h.claude.followups) == 2 and "merge conflicts" in h.claude.followups[1][1]
 
 
 # ---- running failed CI once more before telling the agent ----------------------------
@@ -1437,13 +1492,11 @@ def test_conflict_follow_up_waits_for_a_busy_agent(h):
 
 
 @pytest.mark.parametrize("mergeable, state", [
-    (None, "unknown"),          # GitHub is still computing: look again next pass
     (True, "behind"),           # main moved, but it merges cleanly
     (True, "blocked"),          # branch protection, e.g. a missing approval
     (True, "unstable"),         # a non-required check is failing
     (True, "clean"),
     (False, "blocked"),         # not mergeable, but not because of a conflict
-    (None, "dirty"),            # a stale state without a computed `mergeable`
 ])
 def test_only_a_dirty_pr_counts_as_a_conflict(h, mergeable, state):
     cursor_build(h)
@@ -1457,12 +1510,53 @@ def test_only_a_dirty_pr_counts_as_a_conflict(h, mergeable, state):
     assert h.state(1) == "merged"
 
 
+@pytest.mark.parametrize("state", [
+    "unknown",                  # GitHub is still computing
+    "dirty",                    # a stale state without a computed `mergeable`
+])
+def test_mergeability_not_computed_yet_is_waited_for(tmp_path, state):
+    h = Harness(tmp_path, checks_timeout_minutes=1)
+    cursor_build(h)
+    h.gh.open_pr(10, 1)                                 # CI has passed: a review would be next
+    h.gh.prs[10].update(mergeable=None, mergeable_state=state)
+    h.tick(); h.tick(); h.tick()
+    assert h.state(1) == "pr_open" and h.last(1)["note"] == "waiting for GitHub to compute mergeability"
+    assert h.claude.launches == [] and h.last(1)["review_rounds"] == 0   # no round spent
+    assert h.cursor.followups == []                     # and not taken for a conflict either
+    h.gh.prs[10]["checks"] = "none"
+    h.tick(minutes=5)
+    assert h.last(1)["checks_none_at"] is None          # nor does the wait count against CI
+    h.gh.prs[10]["checks"] = "passed"
+
+    h.gh.conflict(10)                                   # computed: the head conflicts
+    h.tick(); h.tick()
+    assert len(h.cursor.followups) == 1 and h.claude.launches == []
+    assert h.last(1)["review_rounds"] == 0 and "merge conflicts" in h.last(1)["note"]
+
+    h.gh.prs[10]["sha"] = "bbb2222"                     # resolved, and computed as mergeable
+    h.gh.conflict(10, False)
+    h.tick()
+    assert len(h.claude.launches) == 1                  # reviewed as usual from here
+    h.approve(10)
+    h.tick()
+    assert h.state(1) == "merged"
+
+
+def test_mergeability_that_is_never_computed_names_itself_when_the_pr_times_out(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.gh.prs[10].update(mergeable=None, mergeable_state="unknown")
+    h.tick(); h.tick()
+    h.tick(minutes=721)
+    assert h.state(1) == "needs_human" and "compute mergeability" in h.last(1)["error"]
+    assert h.claude.launches == []
+
+
 def test_conflict_does_not_run_the_no_checks_clock(tmp_path):
     h = Harness(tmp_path, checks_timeout_minutes=1)
     cursor_build(h)
     h.gh.open_pr(10, 1, checks="none")                  # GitHub starts no CI on a conflicted head
-    h.gh.prs[10].update(mergeable=None, mergeable_state="unknown")
-    h.tick(); h.tick()                                  # not computed yet: the CI wait starts
+    h.tick(); h.tick()                                  # read as mergeable so far: the CI wait starts
     assert h.last(1)["checks_none_at"] is not None
     h.gh.conflict(10)
     h.tick()
@@ -1517,6 +1611,8 @@ def test_merge_conflict_prompt_names_the_branch_and_the_base():
     assert "o/r" in text and "#42" in text and "issue #7" in text
     assert "`agent/x`" in text and "origin/develop" in text
     assert "do not open a new pull request" in text and "force-push" in text
+    # sent to a fresh Claude session too, which was never given an assignment to refer to
+    assert "original assignment" not in text and "Do not merge the pull request" in text
 
 
 # ---- real provider classes ----------------------------------------------------------
@@ -1842,18 +1938,18 @@ def test_a_build_session_that_came_back_to_work_holds_the_follow_up(h):
 def test_without_a_session_status_the_branch_must_be_quiet_first(h):
     needs_follow_up(h, "claude", "conflict")            # the head was first seen just now
     h.claude.status["claude-1"] = None                  # e.g. the Claude sign-in has expired
-    h.tick(); h.tick(minutes=10)
-    assert h.claude.followups == [] and "must stay quiet for 15 min" in h.last(1)["note"]
+    h.tick(); h.tick(minutes=20)                        # longer than a session has taken to push
+    assert h.claude.followups == [] and "must stay quiet for 30 min" in h.last(1)["note"]
     h.gh.prs[10]["sha"] = "bbb2222"                     # a push: somebody is still writing
     h.tick(minutes=1)
+    h.tick(minutes=20)
+    assert h.claude.followups == []                     # 20 min since that push was seen
     h.tick(minutes=10)
-    assert h.claude.followups == []                     # 10 min since that push was seen
-    h.tick(minutes=5)
     assert len(h.claude.followups) == 1 and h.last(1)["followup_key"] == "conflict:bbb2222"
     h.claude.status["claude-f1"] = None
     h.gh.prs[10]["sha"] = "ccc3333"                     # the follow-up session pushed
-    h.tick(minutes=14)                                  # seen now; the fire was 14 min ago
-    h.tick(minutes=14)
+    h.tick(minutes=29)                                  # seen now; the fire was 29 min ago
+    h.tick(minutes=29)
     assert len(h.claude.followups) == 1
     h.tick(minutes=2)
     assert len(h.claude.followups) == 2
@@ -1933,6 +2029,44 @@ def test_claude_session_status_is_unknown_without_a_way_to_read_it(tmp_path, mon
     assert claude_cloud(tmp_path, credentials_file=str(tmp_path / "none")).exited("cse_1") is None
 
 
+def test_a_claude_status_read_that_fails_is_logged_once_per_cause(tmp_path, monkeypatch, capsys):
+    from harness import providers
+    answer = {"error": LaunchError("HTTP 401: expired")}
+    answer["error"].status = 401
+
+    def post(url, headers, payload=None, method="POST"):
+        if answer["error"]:
+            raise answer["error"]
+        return {"session_status": "idle", "status_bucket": "review_ready"}
+
+    monkeypatch.setattr(providers, "_post_json", post)
+    cloud = claude_cloud(tmp_path)
+    for session in ("cse_1", "cse_2", "cse_1"):         # every session, on every pass
+        assert cloud.exited(session) is None
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1 and "session status not read" in lines[0]
+    assert "HTTP 401: expired" in lines[0] and "oauth-token" not in lines[0]
+
+    answer["error"] = Refused("HTTP 404: not found")    # another cause gets its own line
+    answer["error"].status = 404
+    assert cloud.exited("cse_1") is None and cloud.exited("cse_2") is None
+    assert capsys.readouterr().out.count("HTTP 404: not found") == 1
+
+    answer["error"] = None                              # a read that works says nothing
+    assert cloud.exited("cse_1") is True
+    monkeypatch.setattr(providers.time, "monotonic", lambda real=providers.time.monotonic: real() + 3601)
+    answer["error"] = LaunchError("HTTP 401: expired")
+    answer["error"].status = 401
+    assert cloud.exited("cse_1") is None                # still failing an hour on: said again
+    assert capsys.readouterr().out.count("HTTP 401: expired") == 1
+
+    unsigned = claude_cloud(tmp_path, credentials_file=str(tmp_path / "none"))
+    assert unsigned.exited("cse_1") is None and unsigned.exited("cse_1") is None
+    assert capsys.readouterr().out.count("not signed in") == 1
+    quiet = claude_cloud(tmp_path, session_status=False)   # turned off on purpose: no line
+    assert quiet.exited("cse_1") is None and capsys.readouterr().out == ""
+
+
 @pytest.mark.parametrize("agent, run, exited", [
     ("IDLE", "FINISHED", True), ("IDLE", "ERROR", True), ("IDLE", "CANCELLED", True),
     ("IDLE", "EXPIRED", True), ("ARCHIVED", "RUNNING", True),
@@ -1971,8 +2105,14 @@ def test_cursor_agent_that_is_gone_has_exited_and_refuses_follow_ups(monkeypatch
 
     answers["GET"] = http_error(404, '{"error":{"code":"agent_not_found","message":"Agent not found"}}')
     assert cursor.exited("bc-1") is True                # deleted
+    answers["GET"] = http_error(409, '{"error":{"code":"agent_archived","message":"Archived"}}')
+    assert cursor.exited("bc-1") is True                # archived: nothing of it is running
     answers["GET"] = http_error(404, '{"error":{"code":"run_not_found","message":"Run not found"}}')
     assert cursor.exited("bc-1") is None                # the agent exists; its run is not readable
+    answers["GET"] = http_error(404, "<html><body>404 Not Found</body></html>")
+    assert cursor.exited("bc-1") is None                # a wrong api_url: not an answer about the agent
+    answers["GET"] = http_error(404, '{"error":{"code":"not_found","message":"No such route"}}')
+    assert cursor.exited("bc-1") is None                # a retired path: nor is this
     answers["GET"] = http_error(500, "oops")
     assert cursor.exited("bc-1") is None                # an outage says nothing
     answers["GET"] = http_error(401, "bad key")

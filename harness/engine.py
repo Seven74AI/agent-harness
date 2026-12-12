@@ -766,7 +766,11 @@ class Engine:
                 self.store.update_run(run["id"], now, checks_none_at=None, checks_none_sha="")
             return self.note(run, "pull request is a draft; waiting for the agent to mark it ready")
         sha, branch = pr["head"]["sha"], pr["head"].get("ref", "")
-        # `mergeable` is None while GitHub is still computing it: read it again next pass.
+        # `mergeable` is None while GitHub is still computing it (reading the pull request
+        # starts that): wait and read it again next pass. Going on to CI and review here
+        # could spend a review round, or an approval, on a head about to read `dirty`.
+        if pr.get("mergeable") is None:
+            return self.note(run, "waiting for GitHub to compute mergeability")
         # Only `dirty` is a conflict. `behind`, `blocked` and `unstable` merge cleanly.
         if pr.get("mergeable") is False and pr.get("mergeable_state") == "dirty":
             base = (pr.get("base") or {}).get("ref") or self.cfg.base_branch

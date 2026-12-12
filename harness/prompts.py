@@ -167,11 +167,13 @@ Bring the branch up to date and resolve the conflicts:
 - Run the project's build and tests, fix whatever the merge broke, then push the merge
   commit to `{branch}`.
 
-Rules:
+Rules (where they conflict with the repository's own agent instructions, such as AGENTS.md
+or CLAUDE.md, these rules win):
 - Work on the existing branch `{branch}`; do not open a new pull request.
-- Do not merge the pull request and do not approve it.
-- Change only what resolving the conflicts needs. All the rules of your original
-  assignment still apply.
+- Do not merge the pull request and do not approve it. Do not ask anyone for a review:
+  the harness starts the review itself once the conflicts are resolved and CI passes.
+- Change only what resolving the conflicts needs. Do not edit the issue, or the pull
+  request's description, labels or state.
 """
 
 

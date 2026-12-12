@@ -107,7 +107,39 @@ class Store:
         for name, decl in ADDED_COLUMNS:  # database created by an older version
             if name not in cols:
                 self.db.execute(f"ALTER TABLE runs ADD COLUMN {name} {decl}")
+        self.backfill_followup_sessions()
         self.db.commit()
+
+    def backfill_followup_sessions(self):
+        """Give each run in flight the follow-up sessions the `costs` table names for it.
+
+        `followup_sessions` is what keeps a second writer off a branch: a follow-up
+        waits until every session listed there has exited. The column is newer than
+        the follow-ups themselves, so a run that sent one under an older version has
+        it empty, and the next follow-up would start beside a session still writing.
+        Every follow-up has also been recorded as a cost line (`role = 'follow_up'`,
+        with its `run_id`), so the list is rebuilt from those, oldest first.
+
+        Done each time the database is opened and only adds what is missing, so it
+        also repairs a run whose cost line was written but whose list was not. A
+        Cursor follow-up is a run of the build agent itself: it has no id of its own
+        to add.
+        """
+        rows = self.db.execute(
+            "SELECT r.id, r.external_id, r.followup_sessions, c.external_id AS session "
+            "FROM runs r JOIN costs c ON c.run_id = r.id AND c.provider = r.provider "
+            "WHERE r.state IN (?, ?) AND c.role = 'follow_up' AND c.external_id != '' "
+            "ORDER BY c.id", ACTIVE).fetchall()
+        found = {}
+        for row in rows:
+            run = found.setdefault(row["id"], {"had": row["followup_sessions"].split(), "new": []})
+            known = (row["external_id"], *run["had"], *run["new"])
+            if row["session"] not in known and len(row["session"].split()) == 1:
+                run["new"].append(row["session"])
+        for run_id, run in found.items():
+            if run["new"]:
+                self.db.execute("UPDATE runs SET followup_sessions = ? WHERE id = ?",
+                                (" ".join([*run["had"], *run["new"]]), run_id))
 
     def create_run(self, now, **fields):
         fields.update(launched_at=now, updated_at=now)
