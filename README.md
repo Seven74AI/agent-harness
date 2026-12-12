@@ -276,7 +276,7 @@ plain-text POST to `[notify].url`, which works with ntfy.
 
 `python3 -m harness -c harness.toml web` serves a dashboard: dispatcher
 health, builds in flight with their stage (build, CI, review, merge) and links
-to the agent session and pull request, a queue, recent results, a per-provider
+to the agent session and pull request, the epic board, a per-provider
 comparison, and the event log. It refreshes every 10 seconds.
 
 Epics and stories are one board. Each epic is a card: its stories in the order
@@ -295,7 +295,7 @@ The dispatcher records the story list when it opens an epic, and reads a few
 remembered epics again every pass so a finished epic keeps its stories after
 its label is removed. An epic that finished earlier is remembered from its
 note, even when no title was saved, and is read the same way. Until that first
-record, the board shows the epics and blocked stories it already knows about. A story parked for a person shows as
+record, the board shows the epics and blocked stories it already knows about. A story or epic that is stopped shows the reason, and the pull request when it has one. A later attempt that merges replaces that reason. An issue that is not part of an epic and is still stopped is listed under the board. A story parked for a person shows as
 needs you. A story skipped because another open issue blocks it shows as
 blocked, with that issue. A later epic waits until every story of the blocking
 epic is closed. The blocking epic can stay open for its retrospective.

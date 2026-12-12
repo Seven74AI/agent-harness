@@ -223,6 +223,38 @@ def _epic_rank(phases, waiting_on):
     return 0
 
 
+def _failure(run):
+    """The reason a run is stopped, or None while it is still going or it merged."""
+    if run is None or run["state"] not in ("needs_human", "failed") or not run["error"]:
+        return None
+    return {
+        "error": run["error"], "pr": run["pr"],
+        "pr_url": f"https://github.com/{run['repo']}/pull/{run['pr']}" if run["pr"] else "",
+    }
+
+
+def stopped_outside(board, runs):
+    """Stopped issues that are neither an epic nor one of its stories."""
+    covered = set()
+    for epic in board:
+        covered.add((epic["repo"], epic["issue"]))
+        covered.update((epic["repo"], story["issue"]) for story in epic["stories"])
+    found = []
+    for run in runs:
+        if (run["repo"], int(run["issue"])) in covered:
+            continue
+        failure = _failure(run)
+        if not failure:
+            continue
+        found.append({
+            "repo": run["repo"], "issue": int(run["issue"]), "title": run["title"] or "",
+            "issue_url": _issue_url(run["repo"], run["issue"]),
+            "state": run["state"], **failure,
+        })
+    found.sort(key=lambda item: (item["repo"], item["issue"]))
+    return found
+
+
 def board_view(meta, runs, cost_rows):
     """Epics with their stories in order, and the cost of each story and of the epic."""
     by_issue = {}
@@ -252,14 +284,17 @@ def board_view(meta, runs, cost_rows):
         for story in epic["stories"]:
             rows = by_issue.get((epic["repo"], story["issue"]), [])
             story_costs.extend(rows)
+            run = latest.get((epic["repo"], story["issue"]))
             phase, label, detail = _story_phase(
-                story, latest.get((epic["repo"], story["issue"])),
-                waits.get((epic["repo"], story["issue"]), []),
+                story, run, waits.get((epic["repo"], story["issue"]), []),
                 story["issue"] in held_by.get(key, set()))
+            failure = _failure(run)
             story_rows.append({
                 "issue": story["issue"], "title": story["title"],
                 "issue_url": _issue_url(epic["repo"], story["issue"]),
                 "phase": phase, "phase_label": label, "detail": detail,
+                "pr_url": failure["pr_url"] if failure else "",
+                "pr": failure["pr"] if failure else None,
                 "cost": _presented(rows),
             })
         own_rows = [] if any(story["issue"] == epic["issue"] for story in epic["stories"]) \
@@ -267,6 +302,7 @@ def board_view(meta, runs, cost_rows):
         everyone = story_costs + own_rows
         phases = [story["phase"] for story in story_rows]
         blocks = waiting_on.get(key, [])
+        failure = _failure(latest.get(key))
         cards.append({
             "repo": epic["repo"], "issue": epic["issue"], "title": epic["title"],
             "issue_url": _issue_url(epic["repo"], epic["issue"]),
@@ -274,6 +310,9 @@ def board_view(meta, runs, cost_rows):
             "rank": _epic_rank(phases, blocks),
             "waiting_on": blocks,
             "waiting_on_person": people.get(key, []),
+            "failure": failure["error"] if failure else "",
+            "failure_pr": failure["pr_url"] if failure else "",
+            "failure_pr_n": failure["pr"] if failure else None,
             "cost": _presented(everyone),
             "own": _presented(own_rows),
             "stories": story_rows,
@@ -575,6 +614,7 @@ def snapshot(db_path, cfgs, now=None):
     else:
         health = "running"
     costs = cost_report(cost_rows, now)
+    board = board_view(meta, latest, cost_rows)
     return {
         "now": int(now),
         "repos": [c.repo for c in cfgs],
@@ -587,7 +627,8 @@ def snapshot(db_path, cfgs, now=None):
                  "failed": week.get("failed", 0)},
         "active": [_run(r, now, costs["by_run"].get(r["id"])) for r in active],
         "queue": queue(meta),
-        "board": board_view(meta, latest, cost_rows),
+        "board": board,
+        "stopped": stopped_outside(board, latest),
         "recent": [_run(r, now, costs["by_run"].get(r["id"])) for r in recent],
         "costs": {key: costs[key] for key in ("totals", "by_provider", "lines")},
         "subscription": subscription_view(meta, now),
