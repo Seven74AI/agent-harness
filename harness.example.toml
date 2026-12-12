@@ -10,6 +10,9 @@ build_timeout_minutes = 180   # launch -> PR opened
 pr_timeout_minutes = 720      # PR opened -> merged
 checks_timeout_minutes = 60   # first "no checks" observation -> park (require_checks)
 review_timeout_minutes = 60
+followup_quiet_minutes = 30   # a follow-up never starts a second writer on a branch. When the
+                              # provider cannot say whether the earlier session is still at
+                              # work, the branch must have been quiet this long first
 max_review_rounds = 3
 rerun_failed_ci = true        # Cursor builds: run failed GitHub Actions jobs once more before
                               # telling the agent, so a flaky test is not "fixed" by the agent
@@ -69,6 +72,10 @@ token_env = "CLAUDE_ROUTINE_TOKEN"
 # model = "Opus 5.5"
 # effort = "medium"
 # previous_model = "Fable 5.2"
+# Whether a session is still at work is read with the Claude sign-in on this machine
+# (the routine token has no read access). Without a sign-in, or with this set to false,
+# follow-ups wait for followup_quiet_minutes of quiet on the branch instead.
+# session_status = false
 
 [providers.cursor]
 api_key_env = "CURSOR_API_KEY"

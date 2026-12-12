@@ -93,18 +93,28 @@ def _breakdown(payload):
     return out
 
 
+def signed_in_token(path=None):
+    """The access token of the Claude sign-in on this machine, or "" when there is none.
+
+    It is read, never refreshed: `claude` renews it when it runs, and renewing it here
+    would sign that CLI out.
+    """
+    path = path or os.path.expanduser("~/.claude/.credentials.json")
+    try:
+        with open(path) as handle:
+            token = (json.load(handle).get("claudeAiOauth") or {}).get("accessToken")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return token if isinstance(token, str) else ""
+
+
 def read_subscription(path=None):
     """The plan bars, or an error that never includes the sign-in token.
 
     `keep` means a transient failure: the previous bars are still the ones to show.
     """
-    path = path or os.path.expanduser("~/.claude/.credentials.json")
-    try:
-        with open(path) as handle:
-            token = ((json.load(handle).get("claudeAiOauth") or {}).get("accessToken")) or ""
-    except (OSError, ValueError, AttributeError):
-        return {"windows": [], "breakdown": [], "error": "Claude is not signed in on this machine"}
-    if not isinstance(token, str) or not token:
+    token = signed_in_token(path)
+    if not token:
         return {"windows": [], "breakdown": [], "error": "Claude is not signed in on this machine"}
     request = urllib.request.Request(
         USAGE_URL, method="GET",

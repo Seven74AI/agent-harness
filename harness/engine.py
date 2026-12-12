@@ -28,6 +28,9 @@ from .subscription import read_subscription
 REPO_FILE = ".agent-harness.toml"
 MAX_INSTRUCTIONS = 4000
 RERUN_GRACE_SECONDS = 300   # after a CI re-run, how long an old failure may still show
+EXIT_GRACE_SECONDS = 300    # an exited agent's pull request may still appear this long
+FOLLOW_UPS = {"ci": "CI failure", "review": "review findings", "conflict": "merge conflict"}
+SENT, HELD, PARKED = "sent", "held", "parked"   # what became of a follow-up
 COST_PENDING_FOR = 24 * 3600    # how long a line with no figure is asked again
 COST_SETTLE_FOR = 2 * 3600      # after a run finishes, billing can still move
 COST_READS_PER_TICK = 20        # usage calls in one pass; the rest wait for the next
@@ -675,9 +678,19 @@ class Engine:
             self.set_status(n, self.cfg.label_review)
             self.log(n, f"PR #{pr} opened")
             return
+        # An exit fails the build only once it has lasted EXIT_GRACE_SECONDS. The cloud
+        # providers report it from a status call, and a pull request opened as the
+        # session's last act can show up a moment after the status has turned; failing
+        # at once would start a second build next to that pull request. `None` (the
+        # provider cannot say) is not an exit: the build timeout decides.
         if provider.exited(run["external_id"]):
-            self.fail(run, "the agent exited without opening a pull request")
-        elif now - run["launched_at"] > self.cfg.build_timeout_minutes * 60:
+            if run["exited_at"] is None:
+                self.store.update_run(run["id"], now, exited_at=now)
+            elif now - run["exited_at"] >= EXIT_GRACE_SECONDS:
+                return self.fail(run, "the agent exited without opening a pull request")
+        elif run["exited_at"] is not None:
+            self.store.update_run(run["id"], now, exited_at=None)
+        if now - run["launched_at"] > self.cfg.build_timeout_minutes * 60:
             self.fail(run, f"no pull request after {self.cfg.build_timeout_minutes} min")
 
     def fail(self, run, reason):
@@ -743,11 +756,25 @@ class Engine:
         if now - run["pr_opened_at"] > self.cfg.pr_timeout_minutes * 60:
             return self.park(run, f"PR #{pr_number} not merged after "
                                   f"{self.cfg.pr_timeout_minutes} min ({run['note']})")
+        if run["head_sha"] != pr["head"]["sha"]:
+            # A push is the one sign of a working session that GitHub shows. It dates the
+            # quiet period a follow-up waits for when the provider reports no status.
+            self.store.update_run(run["id"], now, head_sha=pr["head"]["sha"], head_at=now)
+            run = self.store.run(run["id"])
         if pr.get("draft"):
             if run["checks_none_at"] is not None:  # a draft pause must not count against CI
                 self.store.update_run(run["id"], now, checks_none_at=None, checks_none_sha="")
             return self.note(run, "pull request is a draft; waiting for the agent to mark it ready")
         sha, branch = pr["head"]["sha"], pr["head"].get("ref", "")
+        # `mergeable` is None while GitHub is still computing it (reading the pull request
+        # starts that): wait and read it again next pass. Going on to CI and review here
+        # could spend a review round, or an approval, on a head about to read `dirty`.
+        if pr.get("mergeable") is None:
+            return self.note(run, "waiting for GitHub to compute mergeability")
+        # Only `dirty` is a conflict. `behind`, `blocked` and `unstable` merge cleanly.
+        if pr.get("mergeable") is False and pr.get("mergeable_state") == "dirty":
+            base = (pr.get("base") or {}).get("ref") or self.cfg.base_branch
+            return self.resolve_conflict(run, sha, branch, base)
         checks, failed = self.gh.check_details(sha)
         if checks == "none" and not self.cfg.require_checks:
             checks = "passed"
@@ -758,7 +785,9 @@ class Engine:
         if checks == "failed" and self.rerun_ci(run, sha, failed):
             return
         if checks == "failed" and not self._follows_ci(run):
-            self.follow_up(run, f"ci:{sha}", prompts.ci_failed(self.cfg, pr_number, branch, sha, failed))
+            return self.ask_builder(
+                run, f"ci:{sha}", prompts.ci_failed(self.cfg, pr_number, branch, sha, failed),
+                "failing CI", "CI failed; waiting for the agent to fix it")
         if checks == "passed" and run["rerun_sha"] == sha and run["rerun_failed"]:
             msg = (f"flaky CI on PR #{pr_number}: {run['rerun_failed']} failed, then passed "
                    "when run again. The test needs fixing.")
@@ -777,12 +806,37 @@ class Engine:
         if verdict == "approve":
             return self.merge(run, sha)
         if verdict == "request_changes":
-            self.follow_up(run, f"review:{sha}",
-                           prompts.changes_requested(self.cfg, pr_number, branch, review))
-            return self.note(run, "changes requested; waiting for the agent to push fixes")
+            return self.ask_builder(
+                run, f"review:{sha}", prompts.changes_requested(self.cfg, pr_number, branch, review),
+                "changes requested by its review",
+                "changes requested; waiting for the agent to push fixes")
         if now - run["review_at"] > self.cfg.review_timeout_minutes * 60:
             self.log(n, "review timed out; requesting a new one")
             self.request_review(run, sha, counts=False)
+
+    def resolve_conflict(self, run, sha, branch, base):
+        """The PR conflicts with its base branch: ask the builder to resolve it.
+
+        Checked before CI and review. GitHub starts no pull-request workflow for a head
+        it cannot merge, so a conflict that predates CI used to be parked as "CI never
+        reported checks", and one that came after CI spent a review and an approval on
+        a PR that then failed to merge. The builder gets one follow-up per head commit:
+        resolving the conflict takes a push, and a new head that still conflicts is
+        asked about again. A builder that cannot be sent a follow-up (the local runner)
+        is parked at once, as is one whose provider refuses it (`follow_up`): nobody
+        else would resolve it.
+        The "no checks" clock is cleared, as for a draft, so the wait for the agent does
+        not count against CI and the resolved head gets a fresh grace period.
+        """
+        n, where = run["pr"], f"merge conflicts with `{base}`"
+        if not hasattr(self.providers.get(run["provider"]), "follow_up"):
+            return self.park(run, f"PR #{n} has {where} and the {run['provider']} builder "
+                                  "cannot be sent a follow-up to resolve them")
+        if run["checks_none_at"] is not None:
+            self.store.update_run(run["id"], self.clock(), checks_none_at=None, checks_none_sha="")
+        prompt = prompts.merge_conflict(self.cfg, run["issue"], n, branch, base)
+        return self.ask_builder(run, f"conflict:{sha}", prompt, where,
+                                f"{where}; waiting for the agent to resolve them")
 
     def rerun_ci(self, run, sha, failed):
         """Run failed CI jobs once more before telling the builder. True while that is pending.
@@ -813,37 +867,98 @@ class Engine:
         self.note(run, f"CI failed ({names}); running the failed jobs once more")
         return True
 
-    def follow_up(self, run, key, text):
-        """Send the builder one follow-up run per event, if it does not watch its PR itself.
+    def ask_builder(self, run, key, text, problem, waiting):
+        """Send the builder a follow-up about `problem`, and note what the run waits for.
 
-        A Claude session reacts to CI on its own PR (follows_ci) but its routine-fire
-        session ends once the build finishes, so review verdicts — which arrive after
-        CI passes — never reach it and must be re-fired as a fresh session. A Cursor
-        agent stops when its run ends, so CI failures and review findings are both sent
-        to it as a new run.
+        `waiting` is the note once the follow-up has been sent. A follow-up that is held
+        back says why instead, so a pull request that then times out names the cause.
+        A refused one has parked the run: its note is left alone.
         """
-        provider = self.providers.get(run["provider"])
+        outcome, why = self.follow_up(run, key, text, problem)
+        if outcome == PARKED:
+            return None
+        return self.note(run, f"{problem}; the follow-up waits: {why}" if outcome == HELD else waiting)
+
+    def follow_up(self, run, key, text, problem):
+        """Send the builder one follow-up per event (`key`: kind and head commit).
+
+        A Claude session reacts to CI on its own PR (follows_ci) but not to a review
+        verdict or a merge conflict, and it cannot be resumed: its follow-up is a fresh
+        session on the same branch. A Cursor agent stops when its run ends, so CI
+        failures, review findings and conflicts are all sent to it as a new run.
+
+        Returns (outcome, why), the same for every kind of follow-up:
+          SENT    sent now or on an earlier pass, or the builder takes no follow-ups.
+          HELD    not sent, and tried again on the next pass: an earlier session of this
+                  run may still be writing to the branch (`builder_at_work`), the agent
+                  is busy (HTTP 409), or the provider could not be reached.
+          PARKED  the provider refused it (HTTP 400, 404, 422, or an archived agent): the
+                  agent is gone, or will never take this follow-up, and nobody else would
+                  act on the problem. The run is handed to a person at once instead of
+                  waiting out `pr_timeout_minutes`.
+        """
+        provider, name = self.providers.get(run["provider"]), run["provider"]
         if run["followup_key"] == key or not hasattr(provider, "follow_up"):
-            return
+            return SENT, ""
+        what = FOLLOW_UPS[key.split(":")[0]]
+        why = self.builder_at_work(run, provider)
+        if why:
+            return HELD, why
         try:
             result = provider.follow_up(run["external_id"], text)
         except Busy:
-            return  # still on an earlier run; try again next tick
-        except Refused as e:  # e.g. the agent was deleted: asking again will not help
+            return HELD, f"the {name} agent is still busy with an earlier run"
+        except Refused as e:
             self.store.update_run(run["id"], self.clock(), followup_key=key)
-            self.log(run["issue"], f"the {run['provider']} agent refused the follow-up: {e}")
-            return
+            self.park(run, f"PR #{run['pr']} has {problem} and the {name} agent refused the "
+                           f"{what} follow-up ({str(e)[:160]})")
+            return PARKED, ""
         except LaunchError as e:
             print(f"#{run['issue']}: follow-up failed, will retry: {e}", flush=True)
-            return
-        where = ""
+            return HELD, f"the {name} agent could not be reached"
+        fields, where = {"followup_key": key, "followup_at": self.clock()}, ""
         if isinstance(result, Launch):
-            self.record_session(run["id"], run["issue"], run["provider"], "follow_up", result)
+            self.record_session(run["id"], run["issue"], name, "follow_up", result)
             if result.url.startswith("http"):
                 where = " " + result.url
-        self.store.update_run(run["id"], self.clock(), followup_key=key)
-        what = "CI failure" if key.startswith("ci:") else "review findings"
-        self.log(run["issue"], f"sent the {what} to the {run['provider']} agent{where}")
+            sessions = run["followup_sessions"].split()
+            if result.external_id and result.external_id not in (run["external_id"], *sessions):
+                fields["followup_sessions"] = " ".join([*sessions, result.external_id])
+        self.store.update_run(run["id"], self.clock(), **fields)
+        self.log(run["issue"], f"sent the {what} to the {name} agent{where}")
+        return SENT, ""
+
+    def builder_at_work(self, run, provider):
+        """Why a follow-up must wait for an earlier session of this run; "" when it need not.
+
+        A follow-up starts a new writer on the pull request's branch, and two at once
+        overwrite each other's pushes. So every session this run has started as a
+        builder (the build, and each fresh session a follow-up started) must have
+        exited first. A session that reacts to its pull request can come back to work,
+        which is why the earlier ones are asked again each time.
+
+        When the provider cannot say (`exited` is None), the branch itself is the
+        evidence: no follow-up sent and no push seen for `followup_quiet_minutes`.
+        That is a guess with two known errors: a session that works longer than that
+        without pushing is taken for finished, and a finished one still delays the
+        follow-up by the full period. A provider that itself refuses a second active
+        run (`one_run_at_a_time`, HTTP 409) needs no such wait.
+        """
+        if not hasattr(provider, "exited"):
+            return ""
+        name, unknown = run["provider"], False
+        for session in dict.fromkeys([run["external_id"], *run["followup_sessions"].split()]):
+            exited = provider.exited(session)
+            if exited is None:
+                unknown = True
+            elif not exited:
+                return f"an earlier {name} session is still at work on the branch"
+        if unknown and not getattr(provider, "one_run_at_a_time", False):
+            quiet_since = max(run["head_at"] or 0, run["followup_at"] or 0)
+            if self.clock() - quiet_since < self.cfg.followup_quiet_minutes * 60:
+                return (f"{name} does not say whether its earlier session is still at work, so "
+                        f"the branch must stay quiet for {self.cfg.followup_quiet_minutes} min")
+        return ""
 
     def request_review(self, run, sha, *, counts=True):
         """Start a review of `sha`. A timed-out review is replaced in place (`counts=False`)."""
