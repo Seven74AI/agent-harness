@@ -748,6 +748,11 @@ class Engine:
                 self.store.update_run(run["id"], now, checks_none_at=None, checks_none_sha="")
             return self.note(run, "pull request is a draft; waiting for the agent to mark it ready")
         sha, branch = pr["head"]["sha"], pr["head"].get("ref", "")
+        # `mergeable` is None while GitHub is still computing it: read it again next pass.
+        # Only `dirty` is a conflict. `behind`, `blocked` and `unstable` merge cleanly.
+        if pr.get("mergeable") is False and pr.get("mergeable_state") == "dirty":
+            base = (pr.get("base") or {}).get("ref") or self.cfg.base_branch
+            return self.resolve_conflict(run, sha, branch, base)
         checks, failed = self.gh.check_details(sha)
         if checks == "none" and not self.cfg.require_checks:
             checks = "passed"
@@ -783,6 +788,31 @@ class Engine:
         if now - run["review_at"] > self.cfg.review_timeout_minutes * 60:
             self.log(n, "review timed out; requesting a new one")
             self.request_review(run, sha, counts=False)
+
+    def resolve_conflict(self, run, sha, branch, base):
+        """The PR conflicts with its base branch: ask the builder to resolve it.
+
+        Checked before CI and review. GitHub starts no pull-request workflow for a head
+        it cannot merge, so a conflict that predates CI used to be parked as "CI never
+        reported checks", and one that came after CI spent a review and an approval on
+        a PR that then failed to merge. The builder gets one follow-up per head commit:
+        resolving the conflict takes a push, and a new head that still conflicts is
+        asked about again. A builder that cannot be sent a follow-up (the local runner),
+        or whose provider refuses it, is parked at once: nobody else would resolve it.
+        The "no checks" clock is cleared, as for a draft, so the wait for the agent does
+        not count against CI and the resolved head gets a fresh grace period.
+        """
+        n, where = run["pr"], f"merge conflicts with `{base}`"
+        if not hasattr(self.providers.get(run["provider"]), "follow_up"):
+            return self.park(run, f"PR #{n} has {where} and the {run['provider']} builder "
+                                  "cannot be sent a follow-up to resolve them")
+        if run["checks_none_at"] is not None:
+            self.store.update_run(run["id"], self.clock(), checks_none_at=None, checks_none_sha="")
+        prompt = prompts.merge_conflict(self.cfg, run["issue"], n, branch, base)
+        if not self.follow_up(run, f"conflict:{sha}", prompt):
+            return self.park(run, f"PR #{n} has {where} and the {run['provider']} agent "
+                                  "refused the follow-up to resolve them")
+        return self.note(run, f"{where}; waiting for the agent to resolve them")
 
     def rerun_ci(self, run, sha, failed):
         """Run failed CI jobs once more before telling the builder. True while that is pending.
@@ -820,30 +850,36 @@ class Engine:
         session ends once the build finishes, so review verdicts — which arrive after
         CI passes — never reach it and must be re-fired as a fresh session. A Cursor
         agent stops when its run ends, so CI failures and review findings are both sent
-        to it as a new run.
+        to it as a new run. Neither resolves a merge conflict unasked, so that is sent
+        to both.
+
+        Returns False only when the provider refused this follow-up; True when it was
+        sent, was sent on an earlier pass, or will be tried again.
         """
         provider = self.providers.get(run["provider"])
         if run["followup_key"] == key or not hasattr(provider, "follow_up"):
-            return
+            return True
         try:
             result = provider.follow_up(run["external_id"], text)
         except Busy:
-            return  # still on an earlier run; try again next tick
+            return True  # still on an earlier run; try again next tick
         except Refused as e:  # e.g. the agent was deleted: asking again will not help
             self.store.update_run(run["id"], self.clock(), followup_key=key)
             self.log(run["issue"], f"the {run['provider']} agent refused the follow-up: {e}")
-            return
+            return False
         except LaunchError as e:
             print(f"#{run['issue']}: follow-up failed, will retry: {e}", flush=True)
-            return
+            return True
         where = ""
         if isinstance(result, Launch):
             self.record_session(run["id"], run["issue"], run["provider"], "follow_up", result)
             if result.url.startswith("http"):
                 where = " " + result.url
         self.store.update_run(run["id"], self.clock(), followup_key=key)
-        what = "CI failure" if key.startswith("ci:") else "review findings"
+        what = {"ci": "CI failure", "conflict": "merge conflict"}.get(
+            key.split(":")[0], "review findings")
         self.log(run["issue"], f"sent the {what} to the {run['provider']} agent{where}")
+        return True
 
     def request_review(self, run, sha, *, counts=True):
         """Start a review of `sha`. A timed-out review is replaced in place (`counts=False`)."""

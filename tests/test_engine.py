@@ -80,7 +80,14 @@ class FakeGitHub:
     def pr(self, n):
         p = self.prs[n]
         return {"merged": p["merged"], "state": p["state"], "head": {"sha": p["sha"], "ref": f"agent/{n}"},
-                "draft": p.get("draft", False)}
+                "base": {"ref": "main"}, "draft": p.get("draft", False),
+                "mergeable": p.get("mergeable", True),
+                "mergeable_state": p.get("mergeable_state", "clean")}
+
+    def conflict(self, n, conflicted=True):
+        """`main` moved under the PR (or the agent resolved it), as GitHub reports it."""
+        self.prs[n].update(mergeable=not conflicted,
+                           mergeable_state="dirty" if conflicted else "clean")
 
     def check_details(self, sha):
         state = next(p["checks"] for p in self.prs.values() if p["sha"] == sha)
@@ -1235,6 +1242,216 @@ def test_draft_period_clears_the_no_checks_timestamp(h):
     h.tick()
     assert h.last(1)["checks_none_at"] is None     # draft pause no longer counts
     assert h.state(1) == "pr_open"
+
+
+# ---- merge conflicts: the builder is asked to resolve them ----------------------------
+
+def claude_build(h, issue=1):
+    """A Claude builder as in production: follows CI itself, can be re-fired."""
+    h.claude = h.providers["claude"] = ClaudeFollowingProvider("claude")
+    h.gh.add_issue(issue)
+    h.tick()
+    assert h.last(issue)["provider"] == "claude"
+
+
+def test_conflict_is_sent_to_the_cursor_agent_once_per_commit(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.gh.conflict(10)
+    h.tick(); h.tick(); h.tick()
+    assert len(h.cursor.followups) == 1                 # not once per tick
+    agent, text = h.cursor.followups[0]
+    assert agent == "cursor-1" and "merge conflicts with `main`" in text
+    assert "`agent/10`" in text and "origin/main" in text and "#10" in text
+    assert h.claude.launches == []                      # no review of an unmergeable PR
+    assert h.state(1) == "pr_open" and "merge conflicts" in h.last(1)["note"]
+    assert h.last(1)["followup_key"] == "conflict:aaa1111"
+    assert any("sent the merge conflict to the cursor agent" in e["message"]
+               for e in h.store.events(20))
+
+    h.gh.prs[10]["sha"] = "bbb2222"                     # pushed, but it still conflicts
+    h.tick(); h.tick()
+    assert len(h.cursor.followups) == 2
+
+    h.gh.prs[10]["sha"] = "ccc3333"                     # resolved: the PR goes on as usual
+    h.gh.conflict(10, False)
+    h.tick()
+    assert len(h.cursor.followups) == 2 and len(h.claude.launches) == 1
+    h.approve(10)
+    h.tick()
+    assert h.state(1) == "merged"
+
+
+def test_conflict_is_sent_to_the_claude_builder_although_it_follows_ci(h):
+    claude_build(h)
+    h.gh.open_pr(10, 1)
+    h.gh.conflict(10)
+    h.tick(); h.tick(); h.tick()
+    assert len(h.claude.followups) == 1                 # follows_ci covers CI, not conflicts
+    session, text = h.claude.followups[0]
+    assert session == "claude-1" and "merge conflicts with `main`" in text
+    assert "o/r" in text and "issue #1" in text         # a fresh session: the prompt stands alone
+    assert h.cursor.launches == [] and h.state(1) == "pr_open"
+
+
+def test_conflict_reaches_the_real_claude_and_cursor_providers(tmp_path, monkeypatch):
+    from harness import providers
+    calls, sessions = [], iter(range(1, 99))
+
+    def post(url, headers, payload=None, method="POST"):
+        if method == "POST":                            # Cursor usage polling is a GET
+            calls.append((url, payload))
+        if "routines" in url:                           # every fire is a new session
+            return {"claude_code_session_id": f"sess-{next(sessions)}"}
+        return {"agent": {"id": "bc-1"}, "run": {"id": "run-2"}}
+
+    monkeypatch.setenv("CT", "t")
+    monkeypatch.setenv("CK", "k")
+    monkeypatch.setattr(providers, "_post_json", post)
+    for name, labels, target in (
+            ("claude", ("ready-for-agent",), "/routines/trig_1/fire"),
+            ("cursor", ("ready-for-agent", "agent:cursor"), "/v1/agents/bc-1/runs")):
+        h = Harness(tmp_path)
+        h.providers["claude"] = providers.ClaudeCloud(h.cfg, {"routine_id": "trig_1", "token_env": "CT"})
+        h.providers["cursor"] = providers.CursorCloud(h.cfg, {"api_key_env": "CK"})
+        h.gh.add_issue(1, labels=labels)
+        h.tick()
+        assert h.last(1)["provider"] == name
+        h.gh.open_pr(10, 1)
+        h.gh.conflict(10)
+        calls.clear()
+        h.tick(); h.tick(); h.tick()
+        assert len(calls) == 1, name                    # one follow-up, and no review launched
+        url, payload = calls[0]
+        text = payload["text"] if name == "claude" else payload["prompt"]["text"]
+        assert url.endswith(target) and "merge conflicts with `main`" in text
+        assert h.state(1) == "pr_open"
+        assert [(c["provider"], c["role"]) for c in h.store.costs()] == [(name, "build"), (name, "follow_up")]
+
+
+def test_conflict_parks_a_builder_that_takes_no_follow_ups(h):
+    h.gh.add_issue(1, labels=("ready-for-agent", "runner:vps"))
+    h.tick()
+    assert h.last(1)["provider"] == "local"
+    h.gh.open_pr(10, 1, checks="none")
+    h.tick()                                            # PR found -> pr_open
+    h.gh.conflict(10)
+    h.tick()                                            # parked on the first look, no waiting
+    assert h.state(1) == "needs_human"
+    assert "merge conflicts with `main`" in h.last(1)["error"]
+    assert "local builder cannot be sent a follow-up" in h.last(1)["error"]
+    assert "never reported checks" not in h.last(1)["error"]
+    assert h.gh.issues[1]["labels"] == {"needs-human", "runner:vps"}
+    assert any("merge conflicts" in body for _, body in h.gh.comments)
+    assert any("merge conflicts" in n for n in h.notes)
+
+
+def test_conflict_parks_when_the_agent_refuses_the_follow_up(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.gh.conflict(10)
+    def refuse(*_):
+        from harness.providers import Refused
+        raise Refused("HTTP 404: agent deleted")
+    h.cursor.follow_up = refuse
+    h.tick(); h.tick()
+    assert h.state(1) == "needs_human"
+    assert "merge conflicts" in h.last(1)["error"] and "refused" in h.last(1)["error"]
+
+
+def test_conflict_follow_up_waits_for_a_busy_agent(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.gh.conflict(10)
+    h.cursor.busy = True
+    h.tick(); h.tick()
+    assert h.cursor.followups == [] and h.state(1) == "pr_open"
+    h.cursor.busy = False
+    h.tick(); h.tick()
+    assert len(h.cursor.followups) == 1
+
+
+@pytest.mark.parametrize("mergeable, state", [
+    (None, "unknown"),          # GitHub is still computing: look again next pass
+    (True, "behind"),           # main moved, but it merges cleanly
+    (True, "blocked"),          # branch protection, e.g. a missing approval
+    (True, "unstable"),         # a non-required check is failing
+    (True, "clean"),
+    (False, "blocked"),         # not mergeable, but not because of a conflict
+    (None, "dirty"),            # a stale state without a computed `mergeable`
+])
+def test_only_a_dirty_pr_counts_as_a_conflict(h, mergeable, state):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.gh.prs[10].update(mergeable=mergeable, mergeable_state=state)
+    h.tick(); h.tick(); h.tick()
+    assert h.cursor.followups == []
+    assert len(h.claude.launches) == 1                  # reviewed as usual
+    h.approve(10)
+    h.tick()
+    assert h.state(1) == "merged"
+
+
+def test_conflict_does_not_run_the_no_checks_clock(tmp_path):
+    h = Harness(tmp_path, checks_timeout_minutes=1)
+    cursor_build(h)
+    h.gh.open_pr(10, 1, checks="none")                  # GitHub starts no CI on a conflicted head
+    h.gh.prs[10].update(mergeable=None, mergeable_state="unknown")
+    h.tick(); h.tick()                                  # not computed yet: the CI wait starts
+    assert h.last(1)["checks_none_at"] is not None
+    h.gh.conflict(10)
+    h.tick()
+    assert h.last(1)["checks_none_at"] is None and len(h.cursor.followups) == 1
+    h.tick(minutes=30)                                  # far past the 1-min bound
+    assert h.state(1) == "pr_open" and len(h.cursor.followups) == 1
+    assert "merge conflicts" in h.last(1)["note"]
+
+    h.gh.prs[10]["sha"] = "bbb2222"                     # resolved; CI has not reported yet
+    h.gh.conflict(10, False)
+    h.tick()
+    assert h.state(1) == "pr_open" and h.last(1)["checks_none_sha"] == "bbb2222"
+    h.tick(minutes=2)                                   # the bound applies again from here
+    assert h.state(1) == "needs_human" and "never reported checks" in h.last(1)["error"]
+
+
+def test_conflict_after_approval_spends_no_app_approval_or_merge(tmp_path):
+    h = Harness(tmp_path, approving=True)
+    claude_build(h)
+    h.gh.open_pr(10, 1)
+    h.tick(); h.tick()                                  # reviewed by cursor
+    h.post_verdict(10)
+    h.gh.conflict(10)                                   # main moved before the verdict was read
+    h.gh.merge_error = "405 not mergeable"
+    h.tick(); h.tick()
+    assert h.approvals == [] and len(h.claude.followups) == 1
+    assert not any(n == 10 for n, _ in h.gh.comments)   # no "merge was refused" comment
+    assert "merge conflicts" in h.last(1)["note"]
+
+
+def test_conflict_on_a_stuck_pr_names_the_conflict_when_it_times_out(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.gh.conflict(10)
+    h.tick(); h.tick()
+    h.tick(minutes=721)                                 # the agent never pushed a resolution
+    assert h.state(1) == "needs_human" and "merge conflicts with `main`" in h.last(1)["error"]
+
+
+def test_conflicted_draft_is_left_to_the_agent(h):
+    cursor_build(h)
+    h.gh.open_pr(10, 1)
+    h.gh.prs[10]["draft"] = True
+    h.gh.conflict(10)
+    h.tick(); h.tick()
+    assert h.cursor.followups == [] and "draft" in h.last(1)["note"]
+
+
+def test_merge_conflict_prompt_names_the_branch_and_the_base():
+    from harness.prompts import merge_conflict
+    text = merge_conflict(Config(state_dir="/tmp", repo="o/r"), 7, 42, "agent/x", "develop")
+    assert "o/r" in text and "#42" in text and "issue #7" in text
+    assert "`agent/x`" in text and "origin/develop" in text
+    assert "do not open a new pull request" in text and "force-push" in text
 
 
 # ---- real provider classes ----------------------------------------------------------

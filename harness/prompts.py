@@ -149,6 +149,32 @@ still apply.
 """
 
 
+def merge_conflict(cfg, issue, pr, branch, base):
+    """Sent to the builder of a PR that conflicts with its base branch. A Claude follow-up
+    is a fresh session with no memory of the build, so the prompt stands on its own."""
+    return f"""You are the build agent for the GitHub repository {cfg.repo}. Pull request #{pr}
+(branch `{branch}`, implementing issue #{issue}) has merge conflicts with `{base}`: `{base}`
+has moved since the branch was made and GitHub cannot merge the pull request. The harness
+does not review or merge it until the conflicts are resolved.
+
+Bring the branch up to date and resolve the conflicts:
+- Check out the existing branch `{branch}`, fetch, and merge `origin/{base}` into it.
+  Do not rebase and do not force-push.
+- Resolve every conflict so that both sides survive: keep what `{base}` gained, and keep
+  what this pull request does for issue #{issue}. Read the issue and the conflicting
+  commits on `{base}` when the right resolution is not obvious. Do not discard either
+  side's work to make a conflict go away.
+- Run the project's build and tests, fix whatever the merge broke, then push the merge
+  commit to `{branch}`.
+
+Rules:
+- Work on the existing branch `{branch}`; do not open a new pull request.
+- Do not merge the pull request and do not approve it.
+- Change only what resolving the conflicts needs. All the rules of your original
+  assignment still apply.
+"""
+
+
 def changes_requested(cfg, pr, branch, review):
     return f"""You are the build agent for the GitHub repository {cfg.repo}. The harness's
 independent reviewer requested changes on pull request #{pr}. Address each finding, then
