@@ -214,18 +214,49 @@ def test_board_falls_back_to_the_queue_before_an_epic_is_remembered(tmp_path):
     assert [item["issue"] for item in board[0]["waiting_on"]] == [1]
 
 
+def test_a_stopped_run_keeps_its_reason_until_a_later_one_merges(tmp_path):
+    now = time.time()
+    cfg, store = seeded(tmp_path, now)
+    store.set_meta("board:o/r", json.dumps({"epics": [{
+        "issue": 5, "title": "Karaoke", "stories": [
+            {"issue": 7, "title": "Waveform", "state": "open", "labels": []},
+            {"issue": 8, "title": "Lyrics", "state": "closed", "labels": []},
+        ],
+    }]}))
+    store.create_run(now - 100, repo="o/r", issue=7, title="Waveform", provider="claude",
+                     state="needs_human", pr=12, error="PR #12 still not approved after 3 review rounds")
+    store.create_run(now - 200, repo="o/r", issue=8, title="Lyrics", provider="claude",
+                     state="needs_human", pr=9, error="old failure")
+    store.create_run(now - 50, repo="o/r", issue=8, title="Lyrics", provider="claude",
+                     state="merged", pr=10)
+    store.create_run(now - 80, repo="o/r", issue=5, title="Karaoke", provider="claude",
+                     state="needs_human", pr=11, error="PR #11 still not approved after 3 review rounds")
+    store.create_run(now - 30, repo="o/r", issue=99, title="Loose", provider="claude",
+                     state="failed", error="no pull request after 180 min")
+    snap = web.snapshot(cfg.db_path, [cfg], now)
+    epic = snap["board"][0]
+    assert epic["failure"] == "PR #11 still not approved after 3 review rounds"
+    assert epic["failure_pr"] == "https://github.com/o/r/pull/11"
+    assert epic["stories"][0]["detail"] == "PR #12 still not approved after 3 review rounds"
+    assert epic["stories"][0]["pr_url"] == "https://github.com/o/r/pull/12"
+    assert epic["stories"][1]["phase"] == "merged" and epic["stories"][1]["detail"] == ""
+    assert [(row["issue"], row["error"]) for row in snap["stopped"]] == [
+        (99, "no pull request after 180 min")]
+
+
 def test_dashboard_shows_epics_as_a_board():
     html = open(os.path.join(os.path.dirname(__file__), "..", "harness", "dashboard.html"),
                 encoding="utf-8").read()
     assert 'id="epics"' in html
     assert "function renderBoard(" in html and "function costView(" in html
     assert "d.board" in html
+    assert 'id="recent"' not in html and 'id="costs"' not in html
+    assert "failure" in html
 
 
 def test_dashboard_explains_charged_and_list_price():
     html = open(os.path.join(os.path.dirname(__file__), "..", "harness", "dashboard.html"),
                 encoding="utf-8").read()
-    assert 'id="costs"' in html
     assert "Charged is what the provider billed" in html
     assert "function money(" in html
 
