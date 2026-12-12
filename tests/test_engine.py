@@ -826,6 +826,170 @@ def test_a_retrospective_that_cannot_start_is_handed_to_a_person(tmp_path):
     assert h.gh.issues[1]["open"]
 
 
+def retro_launches(h):
+    return [text for text, _pr in h.claude.launches if "## Retrospective" in text]
+
+
+def retro_failures(h, epic=1):
+    return [body for n, body in h.gh.comments if n == epic and "did not finish" in body]
+
+
+def finished_without_trigger(tmp_path, **overrides):
+    """Epic #1 whose only story is closed and whose trigger label is gone. The harness
+    knows it by an older note, as it does an epic that finished before retrospectives ran."""
+    h = bmad_epic(tmp_path, stories=(2,), **overrides)
+    h.gh.issues[1]["labels"].discard("ready-for-agent")
+    h.gh.close_issue(2)
+    h.store.set_meta("epic_note:o/r#1", "✅ All 1 stories of this epic are merged.")
+    return h
+
+
+def test_a_finished_epic_without_its_trigger_still_gets_one_retrospective(tmp_path):
+    h = finished_without_trigger(tmp_path)
+    h.tick()
+    assert len(retro_launches(h)) == 1
+    assert h.store.get_meta("retro:o/r#1").startswith("pending")
+    said = [body for n, body in h.gh.comments if n == 1]
+    assert len(said) == 1 and "A retrospective is running" in said[0]
+    assert "needs-human" not in h.gh.issues[1]["labels"]
+
+    h.tick(minutes=11)                                     # read again while it runs
+    assert len(retro_launches(h)) == 1
+    assert [body for n, body in h.gh.comments if n == 1] == said
+
+    h.gh.comments.append((1, "## Retrospective\n\nverdict: accepted\nepic: 1\n"))
+    h.tick()
+    assert h.store.get_meta("retro:o/r#1") == "done"
+    assert "needs-human" in h.gh.issues[1]["labels"]
+    for _ in range(3):
+        h.tick(minutes=11)                                 # done is final
+    assert len(retro_launches(h)) == 1
+    assert h.store.get_meta("retro:o/r#1") == "done"
+    assert len([body for n, body in h.gh.comments if n == 1]) == 2
+
+
+def test_a_story_closed_by_hand_closes_out_an_epic_that_lost_its_trigger(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.tick()                                               # the board knows the epic
+    h.gh.issues[1]["labels"].discard("ready-for-agent")
+    h.tick(minutes=11)
+    assert retro_launches(h) == []                         # story 2 is still open
+    h.gh.close_issue(2)
+    h.tick(minutes=11)
+    assert len(retro_launches(h)) == 1
+    assert any("All 1 stories" in body for n, body in h.gh.comments if n == 1)
+
+
+def test_a_remembered_epic_that_is_not_finished_gets_no_retrospective(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))                  # 1: a story still open
+    h.gh.issues[1]["labels"].discard("ready-for-agent")
+    h.gh.add_issue(4, labels=("epic",))                    # 4: closed by a person
+    h.gh.add_issue(5, labels=("story",))
+    h.gh.subs[4] = [5]
+    h.gh.close_issue(5)
+    h.gh.close_issue(4)
+    h.gh.add_issue(6, labels=("epic",))                    # 6: no stories
+    h.gh.add_issue(7, labels=("story",))                   # 7: not an epic
+    h.gh.add_issue(8, labels=("story",))
+    h.gh.subs[7] = [8]
+    h.gh.close_issue(8)
+    for n in (1, 4, 6, 7):
+        h.store.set_meta(f"epic_title:o/r#{n}", f"Issue {n}")
+    h.tick()
+    h.tick()                                               # three are read per pass
+    board = json.loads(h.store.get_meta("board:o/r"))["epics"]
+    assert [epic["issue"] for epic in board] == [1, 4, 6, 7]
+    h.tick(minutes=11)
+    assert h.claude.launches == [] and h.gh.comments == []
+    assert h.store.meta_with_prefix("retro:") == {}
+
+
+def test_a_finished_epic_with_a_retrospective_done_is_left_alone(tmp_path):
+    h = finished_without_trigger(tmp_path)
+    h.store.set_meta("retro:o/r#1", "done")
+    h.tick()
+    h.tick(minutes=11)
+    assert h.claude.launches == [] and h.gh.comments == []
+    assert h.store.get_meta("retro:o/r#1") == "done"
+
+
+def test_a_retrospective_already_on_the_epic_is_not_run_again(tmp_path):
+    h = finished_without_trigger(tmp_path)
+    h.gh.comments.append((1, "## Retrospective\n\nverdict: accepted\nepic: 1\n"))
+    h.tick()
+    assert h.claude.launches == []
+    assert h.store.get_meta("retro:o/r#1") == "done"
+    assert "needs-human" in h.gh.issues[1]["labels"]
+
+
+def test_a_retrospective_that_could_not_start_is_tried_again(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,))
+    h.tick()
+    h.gh.open_pr(10, issue=2)
+    h.tick()
+    h.claude.error = "HTTP 503"
+    h.tick()
+    assert h.store.get_meta("retro:o/r#1") == "failed"
+    assert len(retro_failures(h)) == 1 and "tried again" in retro_failures(h)[0]
+    assert "ready-for-agent" not in h.gh.issues[1]["labels"]
+
+    h.tick(minutes=11)                                     # still down: said once
+    assert h.store.get_meta("retro:o/r#1") == "failed"
+    assert len(retro_failures(h)) == 1 and retro_launches(h) == []
+
+    h.claude.error = None
+    h.tick(minutes=11)
+    assert len(retro_launches(h)) == 1
+    assert h.store.get_meta("retro:o/r#1").startswith("pending")
+    assert any("A retrospective is running" in body for n, body in h.gh.comments if n == 1)
+    h.gh.comments.append((1, "## Retrospective\n\nverdict: accepted\nepic: 1\n"))
+    h.tick()
+    h.tick(minutes=11)
+    assert h.store.get_meta("retro:o/r#1") == "done"
+    assert len(retro_launches(h)) == 1 and len(retro_failures(h)) == 1
+
+
+def test_a_failed_retrospective_recorded_before_retries_is_tried_again(tmp_path):
+    h = finished_without_trigger(tmp_path)
+    h.store.set_meta("retro:o/r#1", "failed")              # as older versions left it
+    h.tick()
+    assert len(retro_launches(h)) == 1
+    assert h.store.get_meta("retro:o/r#1").startswith("pending")
+
+
+def test_a_retrospective_that_never_posts_is_retried_up_to_max_attempts(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,), build_timeout_minutes=30, max_attempts=2)
+    h.tick()
+    merge_story(h, 2, 10)
+    h.tick()
+    assert len(retro_launches(h)) == 1
+    h.tick(minutes=31)                                     # timed out, then started again
+    assert len(retro_launches(h)) == 2
+    assert h.store.get_meta("retro:o/r#1").startswith("pending")
+    assert len(retro_failures(h)) == 1 and "tried again" in retro_failures(h)[0]
+    h.tick(minutes=31)                                     # the second one timed out too
+    assert h.store.get_meta("retro:o/r#1") == "failed"
+    assert len(retro_failures(h)) == 2 and "tried again" not in retro_failures(h)[1]
+    for _ in range(3):
+        h.tick(minutes=31)
+    assert len(retro_launches(h)) == 2 and len(retro_failures(h)) == 2
+    assert len([body for n, body in h.gh.comments if n == 1 and "All 1 stories" in body]) == 1
+
+
+def test_a_retrospective_posted_after_its_timeout_is_not_run_again(tmp_path):
+    h = bmad_epic(tmp_path, stories=(2,), build_timeout_minutes=30)
+    h.tick()
+    merge_story(h, 2, 10)
+    h.tick()
+    h.now += 31 * 60
+    h.engine.advance_retrospectives()                      # timed out
+    assert h.store.get_meta("retro:o/r#1") == "failed"
+    h.gh.comments.append((1, "## Retrospective\n\nverdict: accepted\nepic: 1\n"))
+    h.tick()
+    assert h.store.get_meta("retro:o/r#1") == "done"
+    assert len(retro_launches(h)) == 1
+
+
 def test_epic_leaves_hitl_and_parked_stories_to_a_person(tmp_path):
     h = bmad_epic(tmp_path, stories=(2, 3, 4))
     h.gh.issues[2]["labels"].add("hitl")

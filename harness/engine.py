@@ -350,15 +350,7 @@ class Engine:
             return []
         open_subs = [s for s in subs if s.get("state") == "open"]
         if not open_subs:
-            extra = self.schedule_audit_removal(epic)
-            self.schedule_retrospective(epic)
-            self._safe(self.gh.remove_label, n, self.cfg.label_trigger)
-            note = (f"✅ All {len(subs)} stories of this epic are merged. A retrospective "
-                    "is running. When it is posted, this epic is marked for you to close.")
-            if extra:
-                note += " " + extra
-            if self.epic_note(n, note, epic.get("title") or ""):
-                self.notify(f"Epic #{n}: all {len(subs)} stories merged; a retrospective is running")
+            self.close_out(epic, subs)
             return []
         waiting = self.chain_waiting(epic)
         if waiting:
@@ -382,6 +374,37 @@ class Engine:
                           "carry on where they do not depend on these." if held else "",
                        epic.get("title") or "")
         return ready
+
+    def close_out(self, epic, subs):
+        """Finish an open epic whose stories are all closed. True if it is finished.
+
+        Called when a triggered epic's last story closes, and again each time a
+        remembered epic is re-read. Each step is recorded, so a repeat call does
+        only what is still missing and says nothing twice.
+        """
+        n = epic["number"]
+        labels = label_names(epic)
+        if (epic.get("state", "open") != "open" or self.cfg.label_epic not in labels
+                or not subs or any(s.get("state") == "open" for s in subs)):
+            return False
+        extra = self.schedule_audit_removal(epic)
+        started = self.schedule_retrospective(epic)
+        if self.cfg.label_trigger in labels:
+            self._safe(self.gh.remove_label, n, self.cfg.label_trigger)
+        said = (self.store.get_meta(f"epic_note:{self.cfg.repo}#{n}") or "").startswith("✅")
+        if said and not started and not extra:
+            return True
+        running = (self.store.get_meta(f"retro:{self.cfg.repo}#{n}") or "").startswith("pending")
+        note = f"✅ All {len(subs)} stories of this epic are merged."
+        if running:
+            note += (" A retrospective is running. When it is posted, this epic is marked "
+                     "for you to close.")
+        if extra:
+            note += " " + extra
+        if self.epic_note(n, note, epic.get("title") or ""):
+            self.notify(f"Epic #{n}: all {len(subs)} stories merged"
+                        + ("; a retrospective is running" if running else ""))
+        return True
 
     def chain_waiting(self, epic):
         """Open issues this epic is blocked by that have not finished building.
@@ -467,28 +490,56 @@ class Engine:
         self.store.set_meta("audit_prs", "\n".join(kept))
 
     def schedule_retrospective(self, epic):
-        """Start one retrospective. A failed start is handed to a person immediately."""
+        """Start the epic's one retrospective. True if a session was started now.
+
+        `retro:<repo>#<n>` is `pending <time>` while one runs, `done` once it is
+        posted, and `failed` when it did not start or did not post. Only `failed`
+        is tried again: a start that failed for as long as it keeps failing, a
+        session that posted nothing until `max_attempts` sessions have run. A
+        failure is handed to a person immediately.
+        """
         n = epic["number"]
         key = f"retro:{self.cfg.repo}#{n}"
-        if self.store.get_meta(key):
-            return
+        state = self.store.get_meta(key)
+        if state and state != "failed":
+            return False            # running, or done: never a second one
+        if state and self._retro_sessions(n) >= self.cfg.max_attempts:
+            return False            # given up: a person judges the epic
+        posted = self._retro_comment(n)
+        if posted:                  # posted late, or by a person: that is the one
+            self._retro_posted(n, posted)
+            return False
         names = [name for name in self.route([]) if name in self.providers and not self.paused(name)]
         prompt = prompts.retrospective(self.cfg, n, epic.get("title") or "", epic.get("body") or "")
         if not names:
             self._retro_unfinished(n, "no provider could start it")
-            return
+            return False
         try:
             launch = self.providers[names[0]].launch(prompt)
         except LaunchError as e:
             self._retro_unfinished(n, str(e)[:200])
-            return
+            return False
         started = int(self.clock())
+        self.store.set_meta(f"retro_sessions:{self.cfg.repo}#{n}", self._retro_sessions(n) + 1)
         self.store.set_meta(key, f"pending {started}")
         pending = [ln for ln in (self.store.get_meta("retros") or "").splitlines() if ln]
         pending.append(f"{self.cfg.repo} {n} {started}")
         self.store.set_meta("retros", "\n".join(pending))
         self.record_session(None, n, names[0], "retrospective", launch)
         self.log(n, f"retrospective started with {names[0]} {launch.url}")
+        return True
+
+    def _retro_sessions(self, n):
+        """Retrospective sessions started for this epic so far."""
+        try:
+            return int(self.store.get_meta(f"retro_sessions:{self.cfg.repo}#{n}") or 0)
+        except ValueError:
+            return 0
+
+    def _retro_comment(self, n):
+        """The retrospective posted on the epic, or empty."""
+        return next((body for body in self.gh.issue_comments(n)
+                     if body.lstrip().startswith("## Retrospective")), "")
 
     def advance_retrospectives(self):
         """When the retrospective comment appears, mark the epic for a person.
@@ -503,9 +554,7 @@ class Engine:
             if repo != self.cfg.repo:
                 kept.append(line)
                 continue
-            comments = self.gh.issue_comments(n)
-            posted = next((body for body in comments
-                           if body.lstrip().startswith("## Retrospective")), "")
+            posted = self._retro_comment(n)
             if posted:
                 self._retro_posted(n, posted)
                 continue
@@ -526,13 +575,22 @@ class Engine:
         self.notify(f"Epic #{n} retrospective: {verdict}. It is marked for you to close.")
 
     def _retro_unfinished(self, n, reason):
-        self.store.set_meta(f"retro:{self.cfg.repo}#{n}", "failed")
+        """Mark the retrospective failed and tell a person. A later pass may try again."""
+        key = f"retro:{self.cfg.repo}#{n}"
+        if self.store.get_meta(key) == "failed":
+            # A retry that could not start. The person was told at the first failure.
+            print(f"{self.cfg.repo}#{n}: retrospective still not started ({reason})", flush=True)
+            return
+        self.store.set_meta(key, "failed")
+        again = self._retro_sessions(n) < self.cfg.max_attempts
         text = (f"⚠️ The retrospective for this epic did not finish ({reason}). "
-                "It is marked for you to judge.")
+                + ("It will be tried again. " if again else "")
+                + "It is marked for you to judge.")
         self._safe(self.gh.comment, n, text)
         self._safe(self.gh.add_label, n, self.cfg.label_needs_human)
         self.log(n, text)
-        self.notify(f"Epic #{n} needs a human: the retrospective did not finish")
+        self.notify(f"Epic #{n} needs a human: the retrospective did not finish"
+                    + ("; it will be tried again" if again else ""))
 
     def remember_board(self, epic, stories):
         """Keep this epic's stories, in the parent's order, for the dashboard."""
@@ -564,7 +622,8 @@ class Engine:
         self._board_seen.add(epic["number"])
 
     def refresh_remembered_epics(self):
-        """Re-read epics this pass did not open, a few at a time, so finished ones stay current."""
+        """Re-read epics this pass did not open, a few at a time, so finished ones stay
+        current and one that finished without its trigger label is still closed out."""
         if not self.cfg.bmad:
             return
         key = f"board:{self.cfg.repo}"
@@ -598,9 +657,11 @@ class Engine:
                 epic = self.gh.issue(n)
                 if not isinstance(epic, dict) or not isinstance(epic.get("number"), int):
                     continue
-                self.remember_board(epic, self.gh.sub_issues(n) or [])
+                subs = self.gh.sub_issues(n) or []
+                self.remember_board(epic, subs)
+                self.close_out(epic, subs)
             except Exception as e:
-                print(f"board: epic #{n} not read, will retry: {e!r}", flush=True)
+                print(f"board: epic #{n} not refreshed, will retry: {e!r}", flush=True)
 
     def epic_note(self, n, text, title=""):
         """Comment on the epic when its situation changes; True if it did.
